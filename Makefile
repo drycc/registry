@@ -42,7 +42,6 @@ podman-build: check-podman
 build-binary:
 	${DEV_ENV_CMD} go build -ldflags ${LDFLAGS} -o $(BINDIR)/${SHORT_NAME} main.go
 	$(call check-static-binary,$(BINDIR)/${SHORT_NAME})
-	${DEV_ENV_CMD} upx -9 --brute $(BINDIR)/${SHORT_NAME}
 
 test: check-podman podman-build test-style
 	contrib/ci/test.sh ${IMAGE}
