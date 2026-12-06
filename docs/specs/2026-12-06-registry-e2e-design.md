@@ -1,7 +1,7 @@
 # Registry Component E2E Design
 
 **Date:** 2026-12-06
-**Status:** Not implemented
+**Status:** Implemented
 
 ## 1. Purpose
 
@@ -131,7 +131,8 @@ against a port-forwarded registry endpoint; blob inspection uses
 
 ### 8.3 Scenario matrix
 
-**Core profile (PR gate)**
+**Core profile (PR gate)** — `install → auth → push-pull → persistence →
+delete-gc`
 
 1. `install`
    - Start RustFS, wait Ready; build and load the registry image; install the
@@ -144,43 +145,66 @@ against a port-forwarded registry endpoint; blob inspection uses
    - With the chart credentials: `GET /v2/` returns 200 `{}`.
    - With a wrong password: 401. Without credentials: 401.
 3. `push-pull`
-   - Port-forward the registry service; tag the pinned echo image as
-     `localhost:<port>/e2e:v1` and `podman push --creds u:p --tls-verify=false`.
+   - Port-forward the registry Deployment (`127.0.0.1:15000 -> 5000`; the
+     `drycc-registry` Service is headless and declares no ports); tag the
+     pinned echo image as `127.0.0.1:15000/e2e:v1` and
+     `podman push --creds u:p --tls-verify=false --digestfile ...`.
    - Assert `/v2/_catalog` contains `e2e`; `/v2/e2e/tags/list` contains `v1`.
-   - Assert the manifest and blobs exist in RustFS via
-     `kubectl exec ... rclone lsf storage:registry-e2e/docker/registry/v2/...`.
+   - Assert the stored repository objects exist in RustFS via
+     `kubectl exec ... rclone lsf storage:registry/docker/registry/v2/repositories/e2e`
+     (the leading `registry/` segment is the S3 rootdirectory `main.go` sets).
    - `podman pull` the image back and assert the digest matches the pushed
-     manifest digest.
+     manifest digest recorded from the digest file.
 4. `persistence`
-   - Delete the registry pod; wait for Ready; assert the image still pulls and
-     the stored objects are unchanged.
-
-**Extended profile (main/tag/cron)**
-
+   - Delete the registry pod; wait for Ready; re-establish the forward; assert
+     the stored object listing is unchanged and the image still pulls with the
+     same digest.
 5. `delete-gc`
-   - Push `e2e:v2` (different content, shares base layers with `v1`).
-   - Delete the `v1` manifest via the HTTP DELETE API.
+   - Push two **distinct** images: the echo image as `e2e:v1` and a pinned
+     alpine (`E2E_TEST_IMAGE_V2`, no shared layers with `v1`) as `e2e:v2`, so
+     each config blob is a unique GC target.
+   - Delete the `v1` manifest via the HTTP DELETE API (202); assert `v1` is
+     gone from the tags list and its manifest answers 404.
    - Run a real GC in the registry pod
      (`start-registry garbage-collect $DRYCC_REGISTRY_CONFIG --delete-untagged`)
-     and assert the `v1` manifest is 404 and its unreferenced blobs are removed
-     from RustFS while `v2` still pulls.
-   - Assert the daily CronJob exists, triggers successfully via
-     `kubectl create job --from=...`, and completes (its `--dry-run` mode is
-     the documented safe default).
+     and assert the `v1` config blob is removed from RustFS while the `v2`
+     config blob remains and `v2` still pulls with an unchanged digest.
+   - Assert the daily CronJob exists with its documented
+     `--dry-run --delete-untagged` template, then run a one-off job via
+     `kubectl create job --from=...` and wait for completion (the
+     `drycc-controller` ServiceAccount it references is scaffolded first;
+     see §10).
+
+**Extended profile (main/tag/cron)** — appends `redirect` and `proxy` after
+the core list; both are self-contained on a fresh cluster
+(`ensure_base_install`).
+
 6. `redirect`
-   - `helm upgrade` with `values-redirect.yaml` (`redirect: "true"`); wait for
-     rollout.
-   - Assert a blob `GET` returns a 307 redirect to a RustFS URL and that
-     `podman pull` still works through the redirect.
-   - Revert to `redirect: "false"` and assert the pull works again.
+   - `helm upgrade` with `values-redirect.yaml` (`redirect: "true"`), then
+     replace the registry pod: the redirect value lives in `registry-secret`,
+     so the pod template is unchanged and helm alone never rolls the pods.
+   - Assert the server process sets `REGISTRY_STORAGE_REDIRECT_DISABLE=false`,
+     a blob `GET` returns a 307 redirect to the RustFS endpoint, and a real
+     `podman pull` still succeeds with the same digest by following the
+     redirect (containerized pull with a hosts overlay and a RustFS
+     port-forward).
+   - Revert to `values.yaml`, replace the pod again, and assert the blob GET
+     is 200 (no redirect) and the pull works again.
 7. `proxy`
    - Assert the `drycc-registry-proxy` DaemonSet has a Ready pod.
-   - From the host, `curl http://<nodeIP>:5555/v2/_catalog` returns 200
-     **without credentials** (nginx injects Basic auth).
-   - `POST`/`PUT` through 5555 is denied (`limit_except GET HEAD OPTIONS`).
-8. `upgrade-idempotency`
-   - Re-run `helm upgrade` with the same values; the secret lookup must
-     preserve credentials and the registry must stay Ready with data intact.
+   - Through a host port-forward to the proxy pod
+     (`127.0.0.1:15555 -> 8080`; the rootless-podman host→node hostPort 5555
+     return path does not deliver responses), an unauthenticated
+     `GET /v2/_catalog` lists `e2e` (nginx injects Basic auth).
+   - `POST`/`PUT` through the proxy are denied 403
+     (`limit_except GET HEAD OPTIONS`), and the registry's own endpoint still
+     answers 401 without credentials.
+
+`upgrade-idempotency` (re-run `helm upgrade` with the same values; the secret
+lookup must preserve credentials and the registry must stay Ready with data
+intact) is **deferred**: it is not implemented in this delivery. Credential
+preservation across upgrades is exercised implicitly by the `redirect`
+scenario's upgrade/revert cycle.
 
 ### 8.4 Assertion rules
 
@@ -231,13 +255,34 @@ These are my calls, open to correction:
 ## 10. Left to the builder
 
 - Pin the RustFS fixture image (digest-pinned upstream, matching the Storage
-  component's S3 API version) and the node image version.
+  component's S3 API version). The node image is not pinned: the host kind
+  is authoritative and its default node image is used as-is and recorded
+  (matching the Passport/Gateway convention).
 - Choose the exact pinned echo image for push/pull and its digest assertions.
 - Decide whether `cross-namespace`-style checks or additional object-store
   consistency checks are worth extending.
 - Decide runner timeouts and artifact retention.
 - Decide whether a product follow-up (GC CronJob without `--dry-run`, or a
   documented GC runbook) should be filed separately.
+
+Observations recorded during implementation:
+
+- **`drycc-controller` ServiceAccount scaffolding.** The daily GC CronJob
+  template references the `drycc-controller` ServiceAccount, which the
+  controller chart owns in a full Workflow install. In the registry-only
+  E2E namespace it is absent, so `verify_gc_cronjob` ensures it
+  (`kubectl create serviceaccount drycc-controller --dry-run=client -o yaml
+  | kubectl apply -f -`) before running the one-off job from the CronJob.
+  This is harness scaffolding for the disposable cluster, not a chart or
+  product change.
+- **CronJob `--dry-run` product observation.** The daily CronJob runs
+  `garbage-collect ${DRYCC_REGISTRY_CONFIG} --dry-run --delete-untagged`, so
+  scheduled GC only reports what it would reclaim and never deletes
+  anything; real reclamation requires a manual non-dry-run GC. The suite
+  asserts this documented dry-run default and exercises real GC only via
+  exec on the disposable cluster. Whether to ship a non-dry-run CronJob or
+  a documented GC runbook remains a separate product decision (the
+  follow-up item above); no product change was made in this delivery.
 
 ## 11. Risks
 
@@ -256,8 +301,12 @@ These are my calls, open to correction:
 
 ## 12. Rollout
 
-1. Harness, RustFS fixture, chart install, and the install scenario.
-2. Auth and push/pull with RustFS blob verification.
-3. Persistence and delete/GC.
-4. Redirect, proxy, and upgrade idempotency.
+Delivered in this order, each step verified before the next:
+
+1. Harness, RustFS fixture, chart install, and the `install` scenario.
+2. `auth` and `push-pull` with RustFS blob verification.
+3. `persistence`, then `delete-gc`, completing the core profile:
+   `install → auth → push-pull → persistence → delete-gc`.
+4. Extended profile: `redirect`, then `proxy` (appended after the core
+   list). `upgrade-idempotency` is deferred and not implemented.
 5. CI pipeline, publication gating, evidence record, and design status.

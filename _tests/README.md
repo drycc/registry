@@ -465,6 +465,67 @@ cleanup, `proxy_catalog_has`/`proxy_write_status`), a `values-redirect.yaml`-equ
 `redirect`/`proxy` scenarios, and the orchestrator `--list`/unknown-scenario
 behavior (extended `--list` = core + `redirect proxy`).
 
+### Verification evidence
+
+Full verification of the delivered suite — harness unit tests plus both live
+profiles on fresh disposable clusters:
+
+- **Date:** 2026-12-06
+- **Commit:** `c42e7ec` (branch `feat/registry-e2e`)
+- **Runner:** 16 CPUs, 63502136 kB RAM; rootless podman on cgroup v2
+- **Tools:** kind v0.32.0 (go1.26.3 linux/amd64), podman 5.8.1,
+  kubectl client v1.36.1, helm v4.2.0+g0646808
+- **kind node:** `kindest/node:v1.36.1` (the kind v0.32.0 default; kubelet
+  v1.36.1; node container image digest
+  `sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5`)
+- **RustFS fixture:**
+  `docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`
+- **Chart dependency:** `common` 1.1.6 from
+  `oci://registry.drycc.cc/drycc/charts`
+- **Test images:** `docker.io/hashicorp/http-echo:0.2.3` (pushed as `e2e:v1`),
+  `docker.io/library/alpine:3.20` (pushed as `e2e:v2`); redirect client
+  `quay.io/podman/stable:latest`
+
+Commands (from the repository root, with the recorded kind on `PATH`):
+
+```bash
+bash _tests/test_e2e_lib.sh                              # 96 passed, 0 failed
+KIND_EXPERIMENTAL_PROVIDER=podman PROFILE=core _tests/registry-e2e.sh      # 5/5 PASS
+KIND_EXPERIMENTAL_PROVIDER=podman PROFILE=extended _tests/registry-e2e.sh  # 7/7 PASS
+```
+
+Scenario durations are wall-clock, derived from per-line timestamps added
+while capturing the run output (the harness log lines themselves carry no
+timestamps).
+
+Core run — cluster `drycc-registry-e2e-2659327-1796549328`, built image tag
+`e2e-c42e7ec-1796549358`; 2 m 35 s total including cluster creation (~29 s):
+
+| Scenario | Result | Duration |
+|---|---|---|
+| `install` | PASS | 74 s |
+| `auth` | PASS | 2 s |
+| `push-pull` | PASS | 3 s |
+| `persistence` | PASS | 40 s |
+| `delete-gc` | PASS | 6 s |
+
+Extended run — cluster `drycc-registry-e2e-2673918-1796549531`, built image
+tag `e2e-c42e7ec-1796549563`; 4 m 27 s total including cluster creation
+(~31 s):
+
+| Scenario | Result | Duration |
+|---|---|---|
+| `install` | PASS | 78 s |
+| `auth` | PASS | 3 s |
+| `push-pull` | PASS | 2 s |
+| `persistence` | PASS | 35 s |
+| `delete-gc` | PASS | 8 s |
+| `redirect` | PASS | 80 s |
+| `proxy` | PASS | 29 s |
+
+Each run created its own fresh cluster and cleanup deleted only that cluster;
+no reused or development (`-dev`) cluster was touched.
+
 ## Woodpecker pipelines
 
 `.woodpecker/` holds one file per pipeline, so each can target a different
