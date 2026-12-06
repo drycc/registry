@@ -464,3 +464,40 @@ cleanup, `proxy_catalog_has`/`proxy_write_status`), a `values-redirect.yaml`-equ
 `values.yaml`-except-`redirect` check, static wiring checks for the
 `redirect`/`proxy` scenarios, and the orchestrator `--list`/unknown-scenario
 behavior (extended `--list` = core + `redirect proxy`).
+
+## Woodpecker pipelines
+
+`.woodpecker/` holds one file per pipeline, so each can target a different
+agent label:
+
+| Pipeline | Agent label | Steps | Events |
+|---|---|---|---|
+| `test-linux.yml` | `type: exec` | `test-linux` (`make test`) | `push`, `tag`, `cron` |
+| `e2e-linux.yml` | `type: e2e` | `e2e-smoke` (`PROFILE=core _tests/registry-e2e.sh`), `e2e-extended` (`PROFILE=extended _tests/registry-e2e.sh`) | smoke: `pull_request`, `push`, `tag`, `cron`; extended: `push`, `tag`, `cron` |
+| `build-linux.yml` | `type: exec` | `publish-linux` (`make podman-build podman-immutable-push`) | `push`, `tag`, `cron` |
+| `manifest.yml` | `type: exec` | `generate-manifest`, `publish-manifest` | `tag`, `push`, `cron` |
+| `chart.yaml` | `type: exec` | `generate-chart` (package and `helm push`) | `push`, `tag`, `cron` |
+
+The E2E steps run only `_tests/registry-e2e.sh` with `image: bash` and no
+`environment`: the harness needs no publish or registry credentials. It builds
+the image locally (`make podman-build` with the documented defaults, e.g.
+`CODENAME=trixie`) and every image it preloads into kind comes from the public
+upstream registries in its documented defaults.
+
+Gating: `e2e-linux` declares `depends_on: test-linux`, so the unit-test gate
+runs first. `build-linux.yml` declares `depends_on: [test-linux, e2e-linux]`
+and `chart.yaml` declares `depends_on: [manifest, e2e-linux]` (the manifest
+chain stays: `manifest` still depends on `build-linux`). Publication therefore
+waits for **both** the unit-test gate and the E2E pipelines: a failing E2E run
+blocks the image push, the manifest push, and the chart push, on `push` and on
+`tag` alike.
+
+The CI agents have hard prerequisites; the pipelines assume provisioned
+runners and never create or configure one:
+
+- The `type: exec` agents (unit tests, publication) need `make`, `podman`,
+  `helm`, and the registry secrets already configured.
+- The `type: e2e` agent needs `podman`, `kind`, `kubectl`, `helm`, `python3`,
+  `curl`, and nested-container support (kind nodes run inside the agent).
+  Extended runs need more CPU and memory than the core profile. The suite
+  does not provision runners.
