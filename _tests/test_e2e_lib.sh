@@ -1,0 +1,789 @@
+#!/usr/bin/env bash
+# Unit tests for _tests/e2e_lib.sh and the registry-e2e.sh orchestrator.
+#
+# Runs with host bash only. It must not create a kind cluster or call real
+# cluster tools: fake executables live in a temporary PATH directory and
+# record their arguments for assertions.
+#
+# Asserts:
+#   - require_cmd fails (non-zero, clear message) for a missing tool and
+#     succeeds for present tools.
+#   - e2e_cluster_name honors E2E_REUSE: prints the fixed dev name when
+#     E2E_REUSE=1, otherwise drycc-registry-e2e-<pid>-<epoch>.
+#   - cleanup deletes only the named cluster (never a blanket
+#     `kind delete clusters`) and only $E2E_TMP; a KUBECONFIG inherited
+#     from outside $E2E_TMP is never deleted; E2E_KEEP/E2E_REUSE
+#     suppress the deletions they must suppress.
+#   - setup_kind asserts podman/kind/kubectl/helm/curl/python3, records
+#     versions, accepts the host kind/helm versions (kind v0.33.0 and
+#     helm v3.22.1 as on the CI e2e agent), rejects helm v2 and rootless
+#     cgroup v1, selects the podman provider unless one is inherited,
+#     creates or reuses the named cluster, and waits for node Ready on
+#     both paths.
+#   - install_storage_fixture preloads the digest-pinned RustFS image
+#     (pull by digest, re-tag, save the tagged archive, kind load),
+#     ensures the fixed drycc-registry namespace, applies rustfs.yaml,
+#     and waits for the drycc-storage rollout; a tag-only RUSTFS_IMAGE
+#     override uses the exists-or-pull path.
+#   - the rustfs.yaml fixture wires Service/drycc-storage:9000 and
+#     Secret/storage-creds (accesskey/secretkey) in drycc-registry, pins
+#     the RustFS image with IfNotPresent, probes readiness, uses a
+#     disposable emptyDir, and never pre-creates the registry bucket.
+#   - values.yaml keeps the chart's default on-cluster storage mode (no
+#     storage overrides) and fixes the registry credentials and redirect.
+#   - registry-e2e.sh --list matches the scenario registry for both
+#     PROFILE=core and PROFILE=extended, and unknown scenarios fail.
+
+# The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
+# subshells for isolation; the sourced library (cleanup/setup_kind) reads
+# them. Suppress the resulting unused-variable and subshell-modification
+# notices file-wide rather than annotating every assignment.
+# shellcheck disable=SC2030,SC2031,SC2034
+set -u
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+LIB="$SCRIPT_DIR/e2e_lib.sh"
+
+PASS=0
+FAILED=0
+
+check() {
+  local desc=$1
+  shift
+  if "$@"; then
+    printf 'ok - %s\n' "$desc"
+    PASS=$((PASS + 1))
+  else
+    printf 'not ok - %s\n' "$desc" >&2
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/registry-e2e-lib-test.XXXXXX")
+cleanup_test_tmp() { rm -rf "$TEST_TMP"; }
+trap cleanup_test_tmp EXIT
+
+# Fake `kind` records every invocation so we can prove cleanup is surgical.
+FAKE_BIN="$TEST_TMP/fakebin"
+KIND_LOG="$TEST_TMP/kind.log"
+mkdir -p "$FAKE_BIN"
+cat > "$FAKE_BIN/kind" << EOF
+#!/usr/bin/env bash
+printf 'kind %s\n' "\$*" >> "$KIND_LOG"
+EOF
+chmod +x "$FAKE_BIN/kind"
+export PATH="$FAKE_BIN:$PATH"
+
+# Pin E2E_TMP so sourcing the library does not allocate its own directory.
+export E2E_TMP="$TEST_TMP/e2e"
+mkdir -p "$E2E_TMP/bin"
+
+if [ ! -f "$LIB" ]; then
+  printf 'not ok - %s exists\n' "$LIB" >&2
+  exit 1
+fi
+
+# shellcheck source=/dev/null
+source "$LIB"
+
+# ---------------------------------------------------------------- require_cmd
+
+require_cmd_present_ok() {
+  require_cmd sh bash
+}
+
+require_cmd_missing_fails() {
+  local out status
+  out=$(
+    E2E_TMP="$TEST_TMP/require-cmd" \
+      bash -c "source '$LIB'; require_cmd no-such-tool-e2e-xyz" 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'no-such-tool-e2e-xyz' || return 1
+}
+
+check "require_cmd succeeds for present commands" require_cmd_present_ok
+check "require_cmd exits non-zero naming the missing tool" require_cmd_missing_fails
+
+# ------------------------------------------------------------ e2e_cluster_name
+
+cluster_name_reuse() {
+  local name
+  name=$(E2E_REUSE=1 e2e_cluster_name)
+  [ "$name" = "drycc-registry-e2e-dev" ]
+}
+
+cluster_name_fresh() {
+  local name
+  name=$(E2E_REUSE=0 e2e_cluster_name)
+  case "$name" in
+    drycc-registry-e2e-[0-9]*-[0-9]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+check "e2e_cluster_name prints the fixed dev name when E2E_REUSE=1" cluster_name_reuse
+check "e2e_cluster_name prints drycc-registry-e2e-<pid>-<epoch> otherwise" cluster_name_fresh
+
+# -------------------------------------------------------------------- wait_for
+
+wait_for_true_ok() {
+  wait_for 0 true
+}
+
+wait_for_false_times_out() {
+  ! wait_for 0 false
+}
+
+check "wait_for returns 0 when the command succeeds" wait_for_true_ok
+check "wait_for returns 1 when the deadline passes" wait_for_false_times_out
+
+# --------------------------------------------------------------------- cleanup
+
+# cleanup must delete exactly one kind cluster, by name, and remove only
+# $E2E_TMP. A decoy outside $E2E_TMP must survive.
+cleanup_deletes_named_cluster_and_tmp_only() {
+  : > "$KIND_LOG"
+  local dir="$TEST_TMP/cleanup-delete"
+  mkdir -p "$dir/sub"
+  local kc="$dir/kubeconfig"
+  touch "$kc"
+  local decoy="$TEST_TMP/decoy"
+  mkdir -p "$decoy"
+  touch "$decoy/keep"
+
+  (
+    CLUSTER=drycc-registry-e2e-4242-1700000000
+    KUBECONFIG="$kc"
+    E2E_TMP="$dir"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    cleanup
+  )
+
+  # Exactly one kind invocation, `delete cluster` with the explicit name.
+  [ "$(wc -l < "$KIND_LOG")" -eq 1 ] || return 1
+  grep -q '^kind delete cluster --name drycc-registry-e2e-4242-1700000000 --kubeconfig '"$dir"'/kubeconfig$' "$KIND_LOG" || return 1
+  # Never the blanket multi-cluster form.
+  grep -q 'delete clusters' "$KIND_LOG" && return 1
+  grep -q -- '--all' "$KIND_LOG" && return 1
+  # Only $E2E_TMP (including the kubeconfig inside it) was removed.
+  [ ! -e "$dir" ] || return 1
+  [ -e "$decoy/keep" ] || return 1
+}
+
+cleanup_keeps_cluster_and_tmp_when_e2e_keep() {
+  : > "$KIND_LOG"
+  local dir="$TEST_TMP/cleanup-keep"
+  mkdir -p "$dir"
+
+  (
+    CLUSTER=drycc-registry-e2e-keep
+    KUBECONFIG=""
+    E2E_TMP="$dir"
+    E2E_REUSE=0
+    E2E_KEEP=1
+    cleanup
+  )
+
+  [ ! -s "$KIND_LOG" ] || return 1
+  [ -d "$dir" ]
+}
+
+cleanup_reuse_keeps_cluster_deletes_tmp() {
+  : > "$KIND_LOG"
+  local dir="$TEST_TMP/cleanup-reuse"
+  mkdir -p "$dir"
+
+  (
+    CLUSTER=drycc-registry-e2e-dev
+    KUBECONFIG="$HOME/.cache/drycc-registry-e2e/kubeconfig-drycc-registry-e2e-dev"
+    E2E_TMP="$dir"
+    E2E_REUSE=1
+    E2E_KEEP=0
+    cleanup
+  )
+
+  [ ! -s "$KIND_LOG" ] || return 1
+  [ ! -e "$dir" ]
+}
+
+check "cleanup deletes only the named cluster and \$E2E_TMP" \
+  cleanup_deletes_named_cluster_and_tmp_only
+check "cleanup keeps cluster and artifacts when E2E_KEEP=1" \
+  cleanup_keeps_cluster_and_tmp_when_e2e_keep
+check "cleanup keeps the cluster when E2E_REUSE=1" \
+  cleanup_reuse_keeps_cluster_deletes_tmp
+
+# cleanup must never delete an inherited KUBECONFIG: only a kubeconfig the
+# harness created under $E2E_TMP may be removed. The fake kind binary keeps
+# the cluster deletion observable without a real cluster.
+cleanup_preserves_inherited_kubeconfig() {
+  : > "$KIND_LOG"
+  local dir="$TEST_TMP/cleanup-inherited-tmp"
+  local inherited_dir="$TEST_TMP/inherited"
+  mkdir -p "$dir" "$inherited_dir"
+  local kc="$inherited_dir/kubeconfig"
+  printf 'inherited user kubeconfig\n' > "$kc"
+
+  (
+    CLUSTER=drycc-registry-e2e-inherited
+    KUBECONFIG="$kc"
+    E2E_TMP="$dir"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    cleanup
+  )
+
+  # The inherited file survives with its content; only $E2E_TMP is removed.
+  [ -f "$kc" ] || return 1
+  grep -q 'inherited user kubeconfig' "$kc" || return 1
+  [ ! -e "$dir" ] || return 1
+  # The cluster deletion still targets exactly the named cluster.
+  grep -q '^kind delete cluster --name drycc-registry-e2e-inherited ' "$KIND_LOG" || return 1
+}
+
+cleanup_removes_harness_kubeconfig_under_tmp() {
+  : > "$KIND_LOG"
+  local dir="$TEST_TMP/cleanup-harness-kc"
+  mkdir -p "$dir"
+  local kc="$dir/kubeconfig"
+  touch "$kc"
+
+  (
+    CLUSTER=drycc-registry-e2e-harness-kc
+    KUBECONFIG="$kc"
+    E2E_TMP="$dir"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    cleanup
+  )
+
+  # The harness-created kubeconfig (and its $E2E_TMP) is gone.
+  [ ! -e "$kc" ] || return 1
+  [ ! -e "$dir" ]
+}
+
+check "cleanup preserves an inherited KUBECONFIG outside \$E2E_TMP" \
+  cleanup_preserves_inherited_kubeconfig
+check "cleanup removes a harness kubeconfig under \$E2E_TMP" \
+  cleanup_removes_harness_kubeconfig_under_tmp
+
+# ------------------------------------------------------------------ setup_kind
+
+# make_setup_sandbox <dir> <kind-log> <kubectl-log> <podman-log>: a PATH
+# directory with fake cluster tools plus symlinks to the coreutils
+# setup_kind needs. Restricting PATH to this directory makes Docker
+# presence deterministic: absent by default, or add a fake `docker` to
+# simulate a host that has the CLI.
+make_setup_sandbox() {
+  local dir=$1 kind_log=$2 kubectl_log=$3 podman_log=$4
+  mkdir -p "$dir"
+  : > "$kind_log"; : > "$kubectl_log"; : > "$podman_log"
+  local tool
+  for tool in awk bash cat curl env grep head mkdir nproc python3 tail; do
+    ln -sf "$(command -v "$tool")" "$dir/$tool"
+  done
+  cat > "$dir/kind" << EOF
+#!/usr/bin/env bash
+printf 'kind %s\n' "\$*" >> "$kind_log"
+if [ "\$1" = "version" ]; then
+  printf 'kind %s go1.26.3 linux/amd64\n' "\${FAKE_KIND_VERSION:-v0.32.0}"
+fi
+if [ "\$1" = "get" ] && [ "\$2" = "clusters" ]; then
+  printf '%s\n' "\${FAKE_KIND_CLUSTERS:-}"
+fi
+exit 0
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$kubectl_log"
+if [ "\$1" = "version" ]; then
+  printf 'Client Version: v1.36.1\n'
+fi
+exit 0
+EOF
+  cat > "$dir/helm" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "version" ]; then
+  printf '%s\n' "${FAKE_HELM_VERSION:-v4.2.0+g0646808}"
+fi
+exit 0
+EOF
+  cat > "$dir/podman" << EOF
+#!/usr/bin/env bash
+printf 'podman %s\n' "\$*" >> "$podman_log"
+if [ "\$1" = "--version" ]; then
+  printf 'podman version 5.8.1\n'
+fi
+if [ "\$1" = "info" ]; then
+  if [ "\${FAKE_PODMAN_INFO_FAIL:-0}" = "1" ]; then
+    exit 1
+  fi
+  case "\$3" in
+    '{{.Host.Security.Rootless}}') printf '%s\n' "\${FAKE_PODMAN_ROOTLESS:-true}" ;;
+    '{{.Host.CgroupsVersion}}')
+      if [ "\${FAKE_PODMAN_LEGACY_FIELD:-0}" != "1" ]; then
+        printf '%s\n' "\${FAKE_PODMAN_CGROUP:-v2}"
+      fi
+      ;;
+    '{{.Host.CgroupVersion}}') printf '%s\n' "\${FAKE_PODMAN_CGROUP:-v2}" ;;
+  esac
+fi
+exit 0
+EOF
+  chmod +x "$dir/kind" "$dir/kubectl" "$dir/helm" "$dir/podman"
+}
+
+setup_kind_creates_cluster_and_waits_ready() {
+  local dir="$TEST_TMP/setup-ok"
+  local kind_log="$TEST_TMP/setup-ok-kind.log"
+  local kubectl_log="$TEST_TMP/setup-ok-kubectl.log"
+  local podman_log="$TEST_TMP/setup-ok-podman.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
+  (
+    export PATH="$dir"
+    unset KIND_EXPERIMENTAL_PROVIDER
+    CLUSTER=drycc-registry-e2e-setup-ok
+    KUBECONFIG="$E2E_TMP/kubeconfig-setup-ok"
+    E2E_REUSE=0
+    setup_kind || exit 1
+    # Docker is absent from the sandbox PATH, so podman must be selected.
+    [ "${KIND_EXPERIMENTAL_PROVIDER:-}" = "podman" ]
+  ) || return 1
+  grep -q '^kind create cluster --name drycc-registry-e2e-setup-ok --config .* --kubeconfig ' "$kind_log" || return 1
+  grep -q '^kubectl wait --for=condition=Ready nodes --all --timeout=180s$' "$kubectl_log" || return 1
+  # Preflight recorded the tool versions.
+  grep -q '^kind version$' "$kind_log" || return 1
+  grep -q '^podman --version$' "$podman_log" || return 1
+}
+
+setup_kind_keeps_existing_provider_with_docker() {
+  local dir="$TEST_TMP/setup-docker"
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-docker-kind.log" \
+    "$TEST_TMP/setup-docker-kubectl.log" "$TEST_TMP/setup-docker-podman.log"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/docker"
+  chmod +x "$dir/docker"
+  (
+    export PATH="$dir"
+    export KIND_EXPERIMENTAL_PROVIDER=docker
+    CLUSTER=drycc-registry-e2e-setup-docker
+    KUBECONFIG="$E2E_TMP/kubeconfig-setup-docker"
+    E2E_REUSE=0
+    setup_kind || exit 1
+    [ "$KIND_EXPERIMENTAL_PROVIDER" = "docker" ]
+  )
+}
+
+setup_kind_selects_podman_even_with_docker() {
+  local dir="$TEST_TMP/setup-docker-unset"
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-docker-unset-kind.log" \
+    "$TEST_TMP/setup-docker-unset-kubectl.log" "$TEST_TMP/setup-docker-unset-podman.log"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/docker"
+  chmod +x "$dir/docker"
+  (
+    export PATH="$dir"
+    unset KIND_EXPERIMENTAL_PROVIDER
+    CLUSTER=drycc-registry-e2e-setup-docker-unset
+    KUBECONFIG="$E2E_TMP/kubeconfig-setup-docker-unset"
+    E2E_REUSE=0
+    setup_kind || exit 1
+    # The harness always runs kind on podman, even when the docker CLI
+    # exists on the host (a shared agent may have no Docker daemon).
+    [ "${KIND_EXPERIMENTAL_PROVIDER:-}" = "podman" ]
+  )
+}
+
+setup_kind_reuse_waits_ready() {
+  local dir="$TEST_TMP/setup-reuse"
+  local kind_log="$TEST_TMP/setup-reuse-kind.log"
+  local kubectl_log="$TEST_TMP/setup-reuse-kubectl.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" \
+    "$TEST_TMP/setup-reuse-podman.log"
+  (
+    export PATH="$dir"
+    export FAKE_KIND_CLUSTERS=drycc-registry-e2e-dev
+    CLUSTER=drycc-registry-e2e-dev
+    KUBECONFIG="$HOME/.cache/drycc-registry-e2e/kubeconfig-drycc-registry-e2e-dev"
+    E2E_REUSE=1
+    setup_kind
+  ) || return 1
+  # The existing cluster is reused, never recreated, and node Ready is
+  # still asserted before scenarios run.
+  grep -q 'create cluster' "$kind_log" && return 1
+  grep -q '^kind get clusters$' "$kind_log" || return 1
+  grep -q '^kubectl wait --for=condition=Ready nodes --all --timeout=180s$' "$kubectl_log"
+}
+
+# The host kind is authoritative: the CI e2e agent runs kind v0.33.0 and
+# helm v3.22.1, and both must be accepted as-is and recorded, never pinned.
+setup_kind_accepts_host_kind_version() {
+  local dir="$TEST_TMP/setup-hostkind" out status
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-hostkind-kind.log" \
+    "$TEST_TMP/setup-hostkind-kubectl.log" "$TEST_TMP/setup-hostkind-podman.log"
+  out=$(
+    export PATH="$dir"
+    export FAKE_KIND_VERSION=v0.33.0
+    CLUSTER=drycc-registry-e2e-hostkind
+    KUBECONFIG="$E2E_TMP/kubeconfig-hostkind"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  printf '%s' "$out" | grep -q 'kind=v0.33.0' || return 1
+  grep -q 'create cluster' "$TEST_TMP/setup-hostkind-kind.log"
+}
+
+setup_kind_accepts_helm_v3() {
+  local dir="$TEST_TMP/setup-helmv3" out status
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-helmv3-kind.log" \
+    "$TEST_TMP/setup-helmv3-kubectl.log" "$TEST_TMP/setup-helmv3-podman.log"
+  out=$(
+    export PATH="$dir"
+    export FAKE_HELM_VERSION=v3.22.1+gd6c1a0e
+    CLUSTER=drycc-registry-e2e-helmv3
+    KUBECONFIG="$E2E_TMP/kubeconfig-helmv3"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  printf '%s' "$out" | grep -q 'helm=v3.22.1' || return 1
+}
+
+setup_kind_rejects_helm_v2() {
+  local dir="$TEST_TMP/setup-helmv2" out status
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-helmv2-kind.log" \
+    "$TEST_TMP/setup-helmv2-kubectl.log" "$TEST_TMP/setup-helmv2-podman.log"
+  out=$(
+    export PATH="$dir"
+    export FAKE_HELM_VERSION=v2.17.0
+    CLUSTER=drycc-registry-e2e-helmv2
+    KUBECONFIG="$E2E_TMP/kubeconfig-helmv2"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'helm v3 or v4 required' || return 1
+  ! grep -q 'create cluster' "$TEST_TMP/setup-helmv2-kind.log"
+}
+
+setup_kind_fails_on_rootless_cgroup_v1() {
+  local dir="$TEST_TMP/setup-cgv1" out status
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-cgv1-kind.log" \
+    "$TEST_TMP/setup-cgv1-kubectl.log" "$TEST_TMP/setup-cgv1-podman.log"
+  out=$(
+    export PATH="$dir"
+    export FAKE_PODMAN_ROOTLESS=true
+    export FAKE_PODMAN_CGROUP=v1
+    CLUSTER=drycc-registry-e2e-cgv1
+    KUBECONFIG="$E2E_TMP/kubeconfig-cgv1"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'cgroup v2' || return 1
+  ! grep -q 'create cluster' "$TEST_TMP/setup-cgv1-kind.log"
+}
+
+setup_kind_rootful_cgroup_v1_ok() {
+  local dir="$TEST_TMP/setup-rootful"
+  local kind_log="$TEST_TMP/setup-rootful-kind.log"
+  make_setup_sandbox "$dir" "$kind_log" \
+    "$TEST_TMP/setup-rootful-kubectl.log" "$TEST_TMP/setup-rootful-podman.log"
+  (
+    export PATH="$dir"
+    export FAKE_PODMAN_ROOTLESS=false
+    export FAKE_PODMAN_CGROUP=v1
+    CLUSTER=drycc-registry-e2e-rootful
+    KUBECONFIG="$E2E_TMP/kubeconfig-rootful"
+    E2E_REUSE=0
+    setup_kind
+  ) || return 1
+  grep -q '^kind create cluster --name drycc-registry-e2e-rootful ' "$kind_log"
+}
+
+setup_kind_legacy_podman_field_ok() {
+  local dir="$TEST_TMP/setup-legacy"
+  local kind_log="$TEST_TMP/setup-legacy-kind.log"
+  make_setup_sandbox "$dir" "$kind_log" \
+    "$TEST_TMP/setup-legacy-kubectl.log" "$TEST_TMP/setup-legacy-podman.log"
+  (
+    export PATH="$dir"
+    export FAKE_PODMAN_LEGACY_FIELD=1
+    CLUSTER=drycc-registry-e2e-legacy
+    KUBECONFIG="$E2E_TMP/kubeconfig-legacy"
+    E2E_REUSE=0
+    setup_kind
+  ) || return 1
+  grep -q '^kind create cluster --name drycc-registry-e2e-legacy ' "$kind_log"
+}
+
+setup_kind_fails_when_podman_unusable() {
+  local dir="$TEST_TMP/setup-podman-fail" out status
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-podman-fail-kind.log" \
+    "$TEST_TMP/setup-podman-fail-kubectl.log" "$TEST_TMP/setup-podman-fail-podman.log"
+  out=$(
+    export PATH="$dir"
+    export FAKE_PODMAN_INFO_FAIL=1
+    CLUSTER=drycc-registry-e2e-podman-fail
+    KUBECONFIG="$E2E_TMP/kubeconfig-podman-fail"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'podman info failed' || return 1
+}
+
+setup_kind_fails_without_podman() {
+  local dir="$TEST_TMP/setup-no-podman" out status
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-no-podman-kind.log" \
+    "$TEST_TMP/setup-no-podman-kubectl.log" "$TEST_TMP/setup-no-podman-podman.log"
+  rm -f "$dir/podman"
+  out=$(
+    export PATH="$dir"
+    CLUSTER=drycc-registry-e2e-no-podman
+    KUBECONFIG="$E2E_TMP/kubeconfig-no-podman"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'podman' || return 1
+}
+
+check "setup_kind creates the named cluster, waits Ready, selects podman" \
+  setup_kind_creates_cluster_and_waits_ready
+check "setup_kind reuse path waits for node Ready without recreating" \
+  setup_kind_reuse_waits_ready
+check "setup_kind keeps an inherited provider when Docker is present" \
+  setup_kind_keeps_existing_provider_with_docker
+check "setup_kind selects podman even when Docker is present" \
+  setup_kind_selects_podman_even_with_docker
+check "setup_kind accepts a host kind version and records it" \
+  setup_kind_accepts_host_kind_version
+check "setup_kind accepts helm v3 as well as v4" \
+  setup_kind_accepts_helm_v3
+check "setup_kind rejects helm v2 loudly" \
+  setup_kind_rejects_helm_v2
+check "setup_kind fails loudly on rootless podman with cgroup v1" \
+  setup_kind_fails_on_rootless_cgroup_v1
+check "setup_kind allows rootful podman with cgroup v1" \
+  setup_kind_rootful_cgroup_v1_ok
+check "setup_kind falls back to the legacy podman cgroup template field" \
+  setup_kind_legacy_podman_field_ok
+check "setup_kind fails loudly when podman info is unusable" \
+  setup_kind_fails_when_podman_unusable
+check "setup_kind fails when podman is missing" \
+  setup_kind_fails_without_podman
+
+# ------------------------------------------------- storage fixture helpers
+
+# make_install_sandbox <dir>: a restricted PATH directory with fake
+# helm/kubectl/podman/kind that record invocations, plus coreutils symlinks.
+# podman `image exists` succeeds unless FAKE_IMAGE_EXISTS=1 (forces a pull).
+make_install_sandbox() {
+  local dir=$1
+  mkdir -p "$dir"
+  local tool
+  for tool in awk bash cat env grep head mkdir rm sleep tail tr; do
+    ln -sf "$(command -v "$tool")" "$dir/$tool"
+  done
+  cat > "$dir/helm" << EOF
+#!/usr/bin/env bash
+printf 'helm %s\n' "\$*" >> "$dir/helm.log"
+exit 0
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+if [ "\$1" = "create" ] && [ "\$2" = "namespace" ]; then
+  # Model --dry-run=client -o yaml so the piped apply sees a real manifest.
+  printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n' "\$3"
+fi
+case "\$*" in
+  *' -f -') cat > "$dir/apply-stdin.yaml" ;;
+esac
+exit 0
+EOF
+  cat > "$dir/podman" << EOF
+#!/usr/bin/env bash
+printf 'podman %s\n' "\$*" >> "$dir/podman.log"
+if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
+  [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
+fi
+exit 0
+EOF
+  cat > "$dir/kind" << EOF
+#!/usr/bin/env bash
+printf 'kind %s\n' "\$*" >> "$dir/kind.log"
+exit 0
+EOF
+  chmod +x "$dir/helm" "$dir/kubectl" "$dir/podman" "$dir/kind"
+}
+
+# The default RUSTFS_IMAGE is digest-pinned (database precedent): pull by
+# digest to verify content, re-tag so the saved archive carries the tag the
+# Deployment references, then kind load. podman save rewrites the manifest,
+# so a digest-pinned reference could never resolve from a preloaded archive.
+install_storage_fixture_preloads_digest_and_applies() {
+  local dir="$TEST_TMP/install-fixture"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-registry-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_storage_fixture
+  ) > /dev/null 2>&1 || return 1
+  local pinned='docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'
+  local tagged='docker.io/rustfs/rustfs:1.0.7'
+  grep -q "^podman pull $pinned$" "$dir/podman.log" || return 1
+  grep -q "^podman tag $pinned $tagged$" "$dir/podman.log" || return 1
+  grep -q "^podman save --format docker-archive -o $E2E_TMP/docker.io_rustfs_rustfs_1.0.7.tar $tagged$" "$dir/podman.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/docker.io_rustfs_rustfs_1.0.7.tar --name drycc-registry-e2e-test$" "$dir/kind.log" || return 1
+  # The fixed namespace is ensured before the fixture is applied.
+  grep -q '^kubectl create namespace drycc-registry --dry-run=client -o yaml$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl apply -f -$' "$dir/kubectl.log" || return 1
+  grep -q '^kind: Namespace' "$dir/apply-stdin.yaml" || return 1
+  grep -q '^  name: drycc-registry' "$dir/apply-stdin.yaml" || return 1
+  grep -q '^kubectl apply -f '"$TEST_TMP"'/fake-repo/_tests/rustfs.yaml$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl -n drycc-registry rollout status deployment/drycc-storage --timeout=300s$' "$dir/kubectl.log"
+}
+
+install_storage_fixture_tag_only_override_uses_exists_path() {
+  local dir="$TEST_TMP/install-fixture-tagonly"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export RUSTFS_IMAGE=docker.io/rustfs/rustfs:9.9.9
+    export FAKE_IMAGE_EXISTS=1
+    CLUSTER=drycc-registry-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_storage_fixture
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^podman image exists docker.io/rustfs/rustfs:9.9.9$' "$dir/podman.log" || return 1
+  grep -q '^podman pull docker.io/rustfs/rustfs:9.9.9$' "$dir/podman.log" || return 1
+  # No digest: no re-tag step, and the archive keeps the given reference.
+  ! grep -q '^podman tag ' "$dir/podman.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/docker.io_rustfs_rustfs_9.9.9.tar --name drycc-registry-e2e-test$" "$dir/kind.log"
+}
+
+check "install_storage_fixture pulls by digest, re-tags, preloads, applies, waits rollout" \
+  install_storage_fixture_preloads_digest_and_applies
+check "install_storage_fixture honors a tag-only RUSTFS_IMAGE override" \
+  install_storage_fixture_tag_only_override_uses_exists_path
+
+# ------------------------------------------------------- fixture static checks
+
+# The fixture must wire exactly what the chart's on-cluster storage mode
+# reads: Service/drycc-storage:9000 and Secret/storage-creds with
+# accesskey/secretkey, all in the fixed drycc-registry namespace.
+rustfs_yaml_wires_storage_service_and_creds() {
+  local f="$SCRIPT_DIR/rustfs.yaml"
+  [ -f "$f" ] || return 1
+  grep -q 'name: drycc-storage' "$f" || return 1
+  grep -q 'kind: Service' "$f" || return 1
+  grep -q 'port: 9000' "$f" || return 1
+  grep -q 'name: storage-creds' "$f" || return 1
+  grep -q 'accesskey:' "$f" || return 1
+  grep -q 'secretkey:' "$f" || return 1
+  grep -q 'namespace: drycc-registry' "$f" || return 1
+  # The credentials the fixture serves must match the Secret the chart reads.
+  grep -q 'RUSTFS_ACCESS_KEY' "$f" || return 1
+  grep -q 'RUSTFS_SECRET_KEY' "$f" || return 1
+  grep -q 'key: accesskey' "$f" || return 1
+  grep -q 'key: secretkey' "$f" || return 1
+}
+
+rustfs_yaml_pins_image_and_probes_readiness() {
+  local f="$SCRIPT_DIR/rustfs.yaml"
+  [ -f "$f" ] || return 1
+  # Tag reference in the manifest (the harness preload enforces the digest;
+  # podman save rewrites it, so a digest reference could never resolve from
+  # a preloaded archive). The verified digest is recorded in a comment.
+  grep -q 'image: docker.io/rustfs/rustfs:1.0.7' "$f" || return 1
+  grep -q 'sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c' "$f" || return 1
+  grep -q 'imagePullPolicy: IfNotPresent' "$f" || return 1
+  grep -q 'readinessProbe:' "$f" || return 1
+  grep -q 'server' "$f" || return 1
+  grep -q -- '--address=:9000' "$f" || return 1
+  grep -q 'emptyDir: {}' "$f" || return 1
+}
+
+# init-registry creates the bucket; the fixture must never pre-create it.
+rustfs_yaml_never_precreates_bucket() {
+  local f="$SCRIPT_DIR/rustfs.yaml"
+  [ -f "$f" ] || return 1
+  ! grep -q 'kind: Job' "$f" || return 1
+  ! grep -Eq 'mc |rclone|mkdir|CreateBucket' "$f" || return 1
+}
+
+values_yaml_keeps_default_on_cluster_storage_mode() {
+  local f="$SCRIPT_DIR/values.yaml"
+  [ -f "$f" ] || return 1
+  grep -q 'username: e2e-registry' "$f" || return 1
+  grep -q 'password:' "$f" || return 1
+  grep -q 'redirect: "false"' "$f" || return 1
+  # No external-storage overrides: the chart default (storage.enabled: true,
+  # http://drycc-storage:9000, bucket registry) is the production path.
+  ! grep -Eq '^(storageEndpoint|storageAccesskey|storageSecretkey|storageBucket|storagePathStyle):' "$f" || return 1
+  ! grep -q '^storage:' "$f" || return 1
+  # imageTag is injected at install time, never hardcoded here.
+  ! grep -q '^imageTag:' "$f" || return 1
+}
+
+check "rustfs.yaml wires Service/drycc-storage:9000 and Secret/storage-creds" \
+  rustfs_yaml_wires_storage_service_and_creds
+check "rustfs.yaml pins the RustFS image, IfNotPresent, readiness probe, emptyDir" \
+  rustfs_yaml_pins_image_and_probes_readiness
+check "rustfs.yaml never pre-creates the registry bucket" \
+  rustfs_yaml_never_precreates_bucket
+check "values.yaml keeps the default on-cluster storage mode and fixed credentials" \
+  values_yaml_keeps_default_on_cluster_storage_mode
+
+# ------------------------------------------------------------- orchestrator
+
+# The orchestrator must list the registered core scenarios, and must
+# reject unknown scenario names with a non-zero exit. E2E_KEEP=1 avoids any
+# cluster/artifact deletion while the traps run.
+orchestrator_list_ok() {
+  local out status
+  out=$(E2E_KEEP=1 bash "$SCRIPT_DIR/registry-e2e.sh" --list 2> /dev/null)
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  [ "$out" = "smoke" ]
+}
+
+orchestrator_extended_list_ok() {
+  local out status
+  out=$(E2E_KEEP=1 PROFILE=extended bash "$SCRIPT_DIR/registry-e2e.sh" --list \
+    2> /dev/null)
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  [ "$out" = "smoke" ]
+}
+
+orchestrator_unknown_scenario_fails() {
+  local status
+  E2E_KEEP=1 bash "$SCRIPT_DIR/registry-e2e.sh" --only does-not-exist \
+    > /dev/null 2>&1
+  status=$?
+  [ "$status" -ne 0 ]
+}
+
+check "registry-e2e.sh --list exits 0 listing the core scenarios" \
+  orchestrator_list_ok
+check "registry-e2e.sh --list with PROFILE=extended lists the extended profile" \
+  orchestrator_extended_list_ok
+check "registry-e2e.sh fails for an unknown scenario" \
+  orchestrator_unknown_scenario_fails
+
+# ------------------------------------------------------------------- summary
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAILED"
+[ "$FAILED" -eq 0 ]
