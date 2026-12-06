@@ -54,6 +54,20 @@
 #     without leaking the -u credential.
 #   - registry-e2e.sh --list matches the scenario registry for both
 #     PROFILE=core and PROFILE=extended, and unknown scenarios fail.
+#   - push_test_image pulls the pinned echo image (exists-or-pull,
+#     E2E_TEST_IMAGE overridable), retags to 127.0.0.1:15000/e2e:v1, pushes
+#     with --creds (redacted in logs) and --tls-verify=false, records the
+#     pushed manifest digest from --digestfile (never a stale file), and
+#     fails loudly on pull/push error, a missing digest file, or a bad
+#     digest; pull_test_image pulls back with redacted creds and fails on a
+#     digest mismatch, a missing pushed digest, or a pull error.
+#   - registry_catalog_has/registry_tag_has match exact JSON membership
+#     (never substrings), reject null tags, curl errors, and invalid JSON,
+#     and never log the -u credential; registry_path_exists requires a
+#     non-empty listing via rclone's absolute path, and
+#     registry_path_listing lists recursively and sorts; the push-pull and
+#     persistence scenarios wire these helpers, the pod replacement by app
+#     label, the Ready re-wait, and the forward restart.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation; the sourced library (cleanup/setup_kind) reads
@@ -939,6 +953,8 @@ check "registry_unauthenticated_401 rejects 200, missing/wrong realm, curl failu
 # FAKE_REGISTRY_USERNAME/PASSWORD), kubectl `port-forward` (a background
 # process that records its live PID in pf.pid then stays alive), and a host
 # `curl` whose response headers/body/status are canned via FAKE_CURL_*.
+# kubectl `exec` is modeled too (FAKE_EXEC_OUTPUT/FAKE_EXEC_STATUS), which
+# the push/pull sandbox reuses for the rclone listing helpers.
 # The curl readiness probe (`-o /dev/null` without `-D`, as port_forward_registry
 # uses) succeeds only while a live forward is recorded, so wait_for cannot
 # return before the forward has started and logged — mirroring real tunnel
@@ -961,6 +977,10 @@ fi
 if [ "\$1" = "-n" ] && [ "\$3" = "port-forward" ]; then
   printf '%s\n' "\$\$" > "$dir/pf.pid"
   exec sleep "\${FAKE_PORT_FORWARD_SLEEP:-30}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "exec" ]; then
+  printf '%s' "\${FAKE_EXEC_OUTPUT:-}"
+  exit "\${FAKE_EXEC_STATUS:-0}"
 fi
 exit 0
 EOF
@@ -1139,6 +1159,389 @@ check "assert_v2_status accepts the expected status and captures headers" \
 check "assert_v2_status rejects wrong status/curl failure without leaking credentials" \
   assert_v2_status_rejects_wrong_status_and_curl_failure
 
+# -------------------------------------------------------- push/pull helpers
+
+# make_push_sandbox <dir>: extend the auth sandbox with the fakes the
+# push/pull helpers need: python3/sort for the JSON and listing helpers,
+# and a podman whose push/pull/inspect outcomes are canned via
+# FAKE_PUSH_STATUS/FAKE_PULL_STATUS/FAKE_IMAGE_DIGEST/FAKE_INSPECT_STATUS
+# (FAKE_IMAGE_EXISTS=1 forces the base-image pull path). A successful fake
+# push writes FAKE_IMAGE_DIGEST to the --digestfile path, like real podman
+# (FAKE_DIGESTFILE_SKIP=1 models a push that records no digest file). The
+# fake podman redacts any --creds credential in its invocation log, like
+# the fake curl.
+make_push_sandbox() {
+  local dir=$1
+  make_auth_sandbox "$dir"
+  ln -sf "$(command -v python3)" "$dir/python3"
+  ln -sf "$(command -v sort)" "$dir/sort"
+  cat > "$dir/podman" << EOF
+#!/usr/bin/env bash
+logged=()
+redact=0
+for a in "\$@"; do
+  if [ "\$redact" = 1 ]; then logged+=(REDACTED); redact=0
+  elif [ "\$a" = "--creds" ]; then logged+=("\$a"); redact=1
+  else logged+=("\$a"); fi
+done
+printf 'podman %s\n' "\${logged[*]}" >> "$dir/podman.log"
+if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
+  [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
+  exit 0
+fi
+if [ "\$1" = "push" ]; then
+  if [ "\${FAKE_PUSH_STATUS:-0}" = "0" ] && [ "\${FAKE_DIGESTFILE_SKIP:-0}" != "1" ]; then
+    prev=
+    for a in "\$@"; do
+      if [ "\$prev" = "--digestfile" ]; then
+        printf '%s\n' "\${FAKE_IMAGE_DIGEST:-}" > "\$a"
+      fi
+      prev=\$a
+    done
+  fi
+  exit "\${FAKE_PUSH_STATUS:-0}"
+fi
+if [ "\$1" = "pull" ]; then
+  exit "\${FAKE_PULL_STATUS:-0}"
+fi
+if [ "\$1" = "inspect" ]; then
+  printf '%s\n' "\${FAKE_IMAGE_DIGEST:-}"
+  exit "\${FAKE_INSPECT_STATUS:-0}"
+fi
+exit 0
+EOF
+  chmod +x "$dir/podman"
+}
+
+push_test_image_pulls_tags_pushes_and_records_digest() {
+  local dir="$TEST_TMP/push-ok"
+  make_push_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_IMAGE_EXISTS=1
+    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-e2e
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    push_test_image || exit 1
+    [ "$REGISTRY_PUSHED_DIGEST" = "sha256:pushed-digest-e2e" ] || exit 1
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^podman pull docker.io/hashicorp/http-echo:0.2.3$' "$dir/podman.log" || return 1
+  grep -q '^podman tag docker.io/hashicorp/http-echo:0.2.3 127.0.0.1:15000/e2e:v1$' "$dir/podman.log" || return 1
+  grep -q "^podman push --creds REDACTED --tls-verify=false --digestfile $E2E_TMP/registry-pushed-digest 127.0.0.1:15000/e2e:v1$" "$dir/podman.log" || return 1
+  # The digest is read from the push --digestfile, not a local inspect:
+  # podman can recompress blobs on push, changing the pushed manifest.
+  ! grep -q '^podman inspect ' "$dir/podman.log" || return 1
+  # The credential never lands in the invocation log.
+  ! grep -q 'test-password' "$dir/podman.log" || return 1
+}
+
+push_test_image_reuses_present_image_and_honors_override() {
+  local dir="$TEST_TMP/push-exists"
+  make_push_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export E2E_TEST_IMAGE=docker.io/hashicorp/http-echo:9.9.9
+    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-e2e
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    push_test_image
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^podman image exists docker.io/hashicorp/http-echo:9.9.9$' "$dir/podman.log" || return 1
+  ! grep -q '^podman pull docker.io/hashicorp/http-echo:9.9.9$' "$dir/podman.log" || return 1
+  grep -q '^podman tag docker.io/hashicorp/http-echo:9.9.9 127.0.0.1:15000/e2e:v1$' "$dir/podman.log"
+}
+
+push_test_image_fails_on_pull_push_error_or_bad_digest() {
+  local dir="$TEST_TMP/push-bad" out status
+  make_push_sandbox "$dir"
+  # A failing base-image pull must fail the helper.
+  out=$(
+    export PATH="$dir"
+    export FAKE_IMAGE_EXISTS=1
+    export FAKE_PULL_STATUS=1
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    push_test_image 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  # A failing push must fail the helper.
+  out=$(
+    export PATH="$dir"
+    export FAKE_PUSH_STATUS=1
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    push_test_image 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'push' || return 1
+  # An empty or non-sha256 digest must fail loudly, never pass silently.
+  out=$(
+    export PATH="$dir"
+    export FAKE_IMAGE_DIGEST=
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    push_test_image 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  out=$(
+    export PATH="$dir"
+    export FAKE_IMAGE_DIGEST=not-a-digest
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    push_test_image 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  # A push that records no digest file must fail, never read a stale one.
+  out=$(
+    export PATH="$dir"
+    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-e2e
+    export FAKE_DIGESTFILE_SKIP=1
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    push_test_image 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'digest file' || return 1
+  ! printf '%s' "$out" | grep -q 'test-password' || return 1
+}
+
+pull_test_image_pulls_and_compares_digest() {
+  local dir="$TEST_TMP/pull-ok"
+  make_push_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-e2e
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
+    pull_test_image
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^podman pull --creds REDACTED --tls-verify=false 127.0.0.1:15000/e2e:v1$' "$dir/podman.log" || return 1
+  ! grep -q 'test-password' "$dir/podman.log" || return 1
+}
+
+pull_test_image_fails_on_mismatch_missing_digest_or_pull_error() {
+  local dir="$TEST_TMP/pull-bad" out status
+  make_push_sandbox "$dir"
+  # A digest mismatch must fail with both digests, never the credential.
+  out=$(
+    export PATH="$dir"
+    export FAKE_IMAGE_DIGEST=sha256:different-digest
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
+    pull_test_image 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'sha256:different-digest' || return 1
+  printf '%s' "$out" | grep -q 'sha256:pushed-digest-e2e' || return 1
+  ! printf '%s' "$out" | grep -q 'test-password' || return 1
+  # No recorded pushed digest: fail loudly instead of comparing to empty.
+  out=$(
+    export PATH="$dir"
+    unset REGISTRY_PUSHED_DIGEST
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    pull_test_image 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  # A failing pull must fail the helper.
+  out=$(
+    export PATH="$dir"
+    export FAKE_PULL_STATUS=1
+    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-e2e
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
+    pull_test_image 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+}
+
+registry_catalog_has_matches_exact_membership() {
+  local dir="$TEST_TMP/catalog-ok"
+  make_push_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='{"repositories":["e2e","other"]}'
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    registry_catalog_has e2e || exit 1
+    # Exact JSON membership: a prefix or an absent repo must not match.
+    registry_catalog_has e2 && exit 1
+    registry_catalog_has missing && exit 1
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'http://127.0.0.1:15000/v2/_catalog' "$dir/curl.log" || return 1
+  grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
+  ! grep -q 'test-password' "$dir/curl.log" || return 1
+}
+
+registry_catalog_has_fails_on_curl_error_or_invalid_json() {
+  local dir="$TEST_TMP/catalog-bad"
+  make_push_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS=7
+    export FAKE_CURL_BODY='{"repositories":["e2e"]}'
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    registry_catalog_has e2e
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='not-json'
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    registry_catalog_has e2e
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+registry_tag_has_matches_exact_membership() {
+  local dir="$TEST_TMP/tags-ok"
+  make_push_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='{"name":"e2e","tags":["v1","v2"]}'
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    registry_tag_has e2e v1 || exit 1
+    registry_tag_has e2e v && exit 1
+    registry_tag_has e2e missing && exit 1
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'http://127.0.0.1:15000/v2/e2e/tags/list' "$dir/curl.log" || return 1
+  grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
+}
+
+registry_tag_has_fails_on_null_tags_or_curl_error() {
+  local dir="$TEST_TMP/tags-bad"
+  make_push_sandbox "$dir"
+  # A null tags field (repository without tags) must not match anything.
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='{"name":"e2e","tags":null}'
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    registry_tag_has e2e v1
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS=7
+    export FAKE_CURL_BODY='{"name":"e2e","tags":["v1"]}'
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    registry_tag_has e2e v1
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+registry_path_exists_requires_a_nonempty_listing() {
+  local dir="$TEST_TMP/path-ok"
+  make_push_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_EXEC_OUTPUT='_manifests/
+_layers/
+'
+    registry_path_exists registry/docker/registry/v2/repositories/e2e || exit 1
+    # rclone lsf exits 0 with empty output for an absent prefix.
+    export FAKE_EXEC_OUTPUT=
+    registry_path_exists registry/docker/registry/v2/repositories/e2e && exit 1
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl -n drycc-registry exec deploy/drycc-registry -- /opt/drycc/rclone/bin/rclone lsf storage:registry/registry/docker/registry/v2/repositories/e2e$' "$dir/kubectl.log" || return 1
+  (
+    export PATH="$dir"
+    export FAKE_EXEC_STATUS=1
+    registry_path_exists registry/docker/registry/v2/repositories/e2e
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+registry_path_listing_is_recursive_and_sorted() {
+  local dir="$TEST_TMP/listing-ok" out
+  make_push_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_EXEC_OUTPUT='_manifests/tags/v1/current/link
+_layers/sha256/aa/link
+_manifests/revisions/sha256/bb/link
+'
+    registry_path_listing registry/docker/registry/v2/repositories/e2e
+  ) || return 1
+  [ "$out" = "_layers/sha256/aa/link
+_manifests/revisions/sha256/bb/link
+_manifests/tags/v1/current/link" ] || return 1
+  grep -q '^kubectl -n drycc-registry exec deploy/drycc-registry -- /opt/drycc/rclone/bin/rclone lsf --recursive storage:registry/registry/docker/registry/v2/repositories/e2e$' "$dir/kubectl.log" || return 1
+  (
+    export PATH="$dir"
+    export FAKE_EXEC_STATUS=1
+    registry_path_listing registry/docker/registry/v2/repositories/e2e
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+# Static scenario wiring: persistence replaces the pod by its app label,
+# waits Ready again, and re-establishes the forward; push-pull asserts the
+# catalog, the tags list, and the stored repository prefix. The grep
+# patterns match the scenario source literally, so the $variables inside
+# single quotes are intentional (SC2016).
+persistence_scenario_replaces_pod_and_restarts_forward() {
+  local f="$SCRIPT_DIR/registry-e2e.sh"
+  grep -q 'delete pod -l app=drycc-registry' "$f" || return 1
+  grep -q 'wait_registry_ready' "$f" || return 1
+  grep -q 'restart_port_forward' "$f" || return 1
+  grep -q 'registry_path_listing' "$f" || return 1
+}
+
+# shellcheck disable=SC2016
+push_pull_scenario_asserts_catalog_tags_and_repository_objects() {
+  local f="$SCRIPT_DIR/registry-e2e.sh"
+  grep -q 'registry_catalog_has "$E2E_TEST_REPO"' "$f" || return 1
+  grep -q 'registry_tag_has "$E2E_TEST_REPO" "$E2E_TEST_TAG"' "$f" || return 1
+  # The repository prefix carries the S3 rootdirectory segment (main.go
+  # sets REGISTRY_STORAGE_S3_ROOTDIRECTORY="/registry").
+  grep -q 'registry_path_exists "$REGISTRY_S3_ROOT/docker/registry/v2/repositories/$E2E_TEST_REPO"' "$f" || return 1
+  grep -q 'pull_test_image' "$f" || return 1
+}
+
+check "push_test_image pulls, retags, pushes with redacted creds, records the digest" \
+  push_test_image_pulls_tags_pushes_and_records_digest
+check "push_test_image reuses a present host image and honors E2E_TEST_IMAGE" \
+  push_test_image_reuses_present_image_and_honors_override
+check "push_test_image fails loudly on pull/push error or a bad digest" \
+  push_test_image_fails_on_pull_push_error_or_bad_digest
+check "pull_test_image pulls with redacted creds and matches the pushed digest" \
+  pull_test_image_pulls_and_compares_digest
+check "pull_test_image fails on digest mismatch, missing digest, or pull error" \
+  pull_test_image_fails_on_mismatch_missing_digest_or_pull_error
+check "registry_catalog_has matches exact JSON membership without leaking credentials" \
+  registry_catalog_has_matches_exact_membership
+check "registry_catalog_has fails on curl error or invalid JSON" \
+  registry_catalog_has_fails_on_curl_error_or_invalid_json
+check "registry_tag_has matches exact JSON membership" \
+  registry_tag_has_matches_exact_membership
+check "registry_tag_has fails on null tags or curl error" \
+  registry_tag_has_fails_on_null_tags_or_curl_error
+check "registry_path_exists requires a non-empty absolute-path rclone listing" \
+  registry_path_exists_requires_a_nonempty_listing
+check "registry_path_listing lists recursively and sorts the output" \
+  registry_path_listing_is_recursive_and_sorted
+check "persistence scenario replaces the pod, waits Ready, restarts the forward" \
+  persistence_scenario_replaces_pod_and_restarts_forward
+check "push-pull scenario asserts catalog, tags, and stored repository objects" \
+  push_pull_scenario_asserts_catalog_tags_and_repository_objects
+
 # ------------------------------------------------------- fixture static checks
 
 # The fixture must wire exactly what the chart's on-cluster storage mode
@@ -1218,7 +1621,9 @@ orchestrator_list_ok() {
   status=$?
   [ "$status" -eq 0 ] || return 1
   [ "$out" = "install
-auth" ]
+auth
+push-pull
+persistence" ]
 }
 
 orchestrator_extended_list_ok() {
@@ -1228,7 +1633,9 @@ orchestrator_extended_list_ok() {
   status=$?
   [ "$status" -eq 0 ] || return 1
   [ "$out" = "install
-auth" ]
+auth
+push-pull
+persistence" ]
 }
 
 orchestrator_unknown_scenario_fails() {

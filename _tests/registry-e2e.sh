@@ -12,6 +12,9 @@
 #   E2E_ONLY=<scenario>    run one scenario
 #   RUSTFS_IMAGE           digest-pinned RustFS fixture image preloaded into
 #                          kind (see _tests/README.md for the default)
+#   E2E_TEST_IMAGE         pinned image pushed/pulled by push-pull and
+#                          persistence (default: hashicorp/http-echo:0.2.3,
+#                          the Gateway E2E image)
 #   VERSION                registry image tag built and installed
 #                          (default: e2e-<git short sha>-<epoch>)
 #   CODENAME               base image codename for make podman-build
@@ -51,7 +54,13 @@ export PATH="$E2E_TMP/bin:$PATH"
 # challenge end-to-end through a local port-forward: unauthenticated /v2/
 # answers 401 with the Basic realm, a wrong password answers 401, and the
 # chart's registry-secret credentials answer 200 with body {}.
-CORE_SCENARIOS=(install auth)
+# `push-pull` pushes the pinned echo image through the forward, asserts
+# the catalog/tags API and the stored repository objects in RustFS, then
+# pulls the image back and compares manifest digests. `persistence`
+# replaces the registry pod and proves the pushed image survives: the
+# stored object listing is unchanged and the pull-back digest still
+# matches.
+CORE_SCENARIOS=(install auth push-pull persistence)
 EXTENDED_SCENARIOS=()
 
 scenario_install() {
@@ -107,6 +116,71 @@ $headers"
   body=${body//$'\r'/}
   body=${body//$'\n'/}
   [ "$body" = '{}' ] || fail "authenticated GET /v2/ body: expected {}, got: $body"
+}
+
+# scenario_push_pull: push the pinned echo image through the host forward,
+# verify the catalog/tags API and the stored repository objects in RustFS,
+# then pull the image back and compare manifest digests. Credentials come
+# from registry_credentials and are never printed.
+scenario_push_pull() {
+  registry_credentials
+  # A fresh tunnel to the current pod, whether or not a previous scenario
+  # (or an E2E_ONLY run on a reused cluster) already established one.
+  restart_port_forward
+  push_test_image
+
+  log "assert GET /v2/_catalog lists $E2E_TEST_REPO"
+  registry_catalog_has "$E2E_TEST_REPO" \
+    || fail "catalog does not list $E2E_TEST_REPO after the push"
+
+  log "assert GET /v2/$E2E_TEST_REPO/tags/list contains $E2E_TEST_TAG"
+  registry_tag_has "$E2E_TEST_REPO" "$E2E_TEST_TAG" \
+    || fail "tags list for $E2E_TEST_REPO does not contain $E2E_TEST_TAG"
+
+  log "assert stored objects exist under $REGISTRY_S3_ROOT/docker/registry/v2/repositories/$E2E_TEST_REPO"
+  registry_path_exists "$REGISTRY_S3_ROOT/docker/registry/v2/repositories/$E2E_TEST_REPO" \
+    || fail "no stored objects under $REGISTRY_S3_ROOT/docker/registry/v2/repositories/$E2E_TEST_REPO"
+
+  pull_test_image
+}
+
+# scenario_persistence: replace the registry pod and prove the pushed image
+# survives in RustFS — the stored object listing under the repository prefix
+# is unchanged and the image pulls back with the same manifest digest.
+scenario_persistence() {
+  registry_credentials
+  restart_port_forward
+  # E2E_ONLY=persistence on a reused cluster has no pushed digest in this
+  # process yet; push first so the scenario is self-contained.
+  if [ -z "${REGISTRY_PUSHED_DIGEST:-}" ]; then
+    push_test_image
+  fi
+
+  local prefix="$REGISTRY_S3_ROOT/docker/registry/v2/repositories/$E2E_TEST_REPO"
+  local before after
+  before=$(registry_path_listing "$prefix") \
+    || fail "could not list stored objects under $prefix before the pod replacement"
+  [ -n "$before" ] || fail "no stored objects under $prefix before the pod replacement"
+
+  log "delete the registry pod and wait for the replacement to become Ready"
+  kubectl -n "$REGISTRY_NAMESPACE" delete pod -l app=drycc-registry \
+    || fail "could not delete the registry pod"
+  wait_registry_ready
+  # rollout status can briefly report the stale pre-deletion status; bound
+  # a pod-level Ready wait on top so exec/pull never hit a starting pod.
+  wait_for 120 kubectl -n "$REGISTRY_NAMESPACE" wait --for=condition=Ready \
+    pod -l app=drycc-registry --timeout=10s \
+    || fail "replacement registry pod did not become Ready"
+  restart_port_forward
+
+  after=$(registry_path_listing "$prefix") \
+    || fail "could not list stored objects under $prefix after the pod replacement"
+  if [ "$before" != "$after" ]; then
+    fail "stored object listing under $prefix changed across the pod replacement"
+  fi
+  log "stored object listing unchanged across the pod replacement"
+
+  pull_test_image
 }
 
 selected_scenarios() {

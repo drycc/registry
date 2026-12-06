@@ -296,6 +296,132 @@ assert_v2_status() {
   printf '%s\n' "$headers"
 }
 
+# -------------------------------------------------------- push/pull helpers
+
+# Test image pushed/pulled by the push-pull and persistence scenarios: the
+# same tag-pinned echo image the Gateway E2E suite uses, pulled on the host
+# (never in-cluster). Overridable for development.
+E2E_TEST_IMAGE=${E2E_TEST_IMAGE:-docker.io/hashicorp/http-echo:0.2.3}
+E2E_TEST_REPO=e2e
+E2E_TEST_TAG=v1
+# S3 rootdirectory the registry config sets (main.go:
+# REGISTRY_STORAGE_S3_ROOTDIRECTORY="/registry"). Bucket object keys are
+# <root>/docker/registry/v2/..., so the repository prefix carries the root
+# segment ahead of the standard distribution layout (verified against the
+# stored _manifests/revisions links in the RustFS bucket).
+# shellcheck disable=SC2034  # read by the push-pull/persistence scenarios
+REGISTRY_S3_ROOT=registry
+# Manifest digest recorded by push_test_image and compared by pull_test_image.
+REGISTRY_PUSHED_DIGEST=
+
+# push_test_image: pull the pinned echo image on the host (exists-or-pull,
+# the kind_load_image convention for tag-only references), retag it to the
+# local forward reference, push it with the registry-secret credentials
+# (never printed), and record the pushed manifest digest into
+# REGISTRY_PUSHED_DIGEST for the pull-back comparison. The digest comes
+# from podman push --digestfile (the pushed manifest itself): podman can
+# recompress blobs on push, so the local image's .Digest may differ from
+# the manifest the registry actually stores.
+push_test_image() {
+  local ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$E2E_TEST_TAG"
+  local digestfile="$E2E_TMP/registry-pushed-digest"
+  log "push $ref (from $E2E_TEST_IMAGE)"
+  podman image exists "$E2E_TEST_IMAGE" || podman pull "$E2E_TEST_IMAGE" \
+    || fail "could not pull the test image $E2E_TEST_IMAGE"
+  podman tag "$E2E_TEST_IMAGE" "$ref" \
+    || fail "could not tag $E2E_TEST_IMAGE as $ref"
+  # Never read a stale digest file from an earlier push.
+  rm -f "$digestfile"
+  podman push --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" --tls-verify=false \
+    --digestfile "$digestfile" "$ref" \
+    || fail "podman push to $ref failed"
+  REGISTRY_PUSHED_DIGEST=$(cat "$digestfile" 2> /dev/null) \
+    || fail "podman push did not record a digest file for $ref"
+  case "$REGISTRY_PUSHED_DIGEST" in
+    sha256:*) ;;
+    *) fail "pushed manifest digest is not a sha256 digest: ${REGISTRY_PUSHED_DIGEST:-empty}" ;;
+  esac
+  log "pushed manifest digest $REGISTRY_PUSHED_DIGEST"
+}
+
+# pull_test_image: pull the pushed reference back through the forward and
+# verify the pulled manifest digest equals REGISTRY_PUSHED_DIGEST. Fails
+# loudly when no digest was recorded (push_test_image must run first).
+pull_test_image() {
+  local ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$E2E_TEST_TAG" pulled
+  [ -n "${REGISTRY_PUSHED_DIGEST:-}" ] \
+    || fail "REGISTRY_PUSHED_DIGEST is unset; push_test_image must run first"
+  log "pull $ref back through the forward"
+  podman pull --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" --tls-verify=false "$ref" \
+    || fail "podman pull of $ref failed"
+  pulled=$(podman inspect --format '{{.Digest}}' "$ref") \
+    || fail "could not inspect the pulled image digest for $ref"
+  if [ "$pulled" != "$REGISTRY_PUSHED_DIGEST" ]; then
+    fail "pulled digest $pulled does not match pushed digest $REGISTRY_PUSHED_DIGEST"
+  fi
+  log "pulled manifest digest matches the pushed digest"
+}
+
+# registry_catalog_has <repository>: authenticated GET /v2/_catalog through
+# the forward must list the repository. The body is parsed as JSON for
+# exact membership (never a substring match); on a mismatch the body (which
+# carries no credentials) is printed for diagnostics. The curl output and
+# status are captured separately so a curl failure is never masked by a
+# succeeding parser (no dependence on the caller's pipefail).
+registry_catalog_has() {
+  local repo=$1 body
+  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/_catalog") || return 1
+  if ! printf '%s' "$body" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+sys.exit(0 if sys.argv[1] in (data.get("repositories") or []) else 1)
+' "$repo"; then
+    printf 'catalog does not list %s; body: %s\n' "$repo" "$body" >&2
+    return 1
+  fi
+}
+
+# registry_tag_has <repository> <tag>: authenticated GET /v2/<repo>/tags/list
+# through the forward must contain the tag (exact JSON membership; a null
+# tags field matches nothing).
+registry_tag_has() {
+  local repo=$1 tag=$2 body
+  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/tags/list") || return 1
+  if ! printf '%s' "$body" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+sys.exit(0 if sys.argv[1] in (data.get("tags") or []) else 1)
+' "$tag"; then
+    printf 'tags list for %s does not contain %s; body: %s\n' "$repo" "$tag" "$body" >&2
+    return 1
+  fi
+}
+
+# registry_path_exists <prefix>: the storage bucket must hold objects under
+# the prefix. Listed with the rclone binary's absolute install-stack path
+# (kubectl exec sees the image ENV PATH, not install-stack's PATH). rclone
+# lsf exits 0 with empty output for an absent prefix, so existence means a
+# non-empty listing.
+registry_path_exists() {
+  local prefix=$1 listing
+  listing=$(registry_pod_exec /opt/drycc/rclone/bin/rclone lsf "storage:registry/$prefix") \
+    || return 1
+  [ -n "$listing" ]
+}
+
+# registry_path_listing <prefix>: sorted recursive object listing under the
+# prefix, for before/after comparison across a pod replacement. The exec
+# output and status are captured separately so a failing rclone is never
+# masked by a succeeding sort.
+registry_path_listing() {
+  local listing
+  listing=$(registry_pod_exec /opt/drycc/rclone/bin/rclone lsf --recursive "storage:registry/$1") \
+    || return 1
+  printf '%s\n' "$listing" | sort
+}
+
 # Rootless podman needs cgroup v2 (with user delegation) for kind nodes;
 # fail loudly here instead of deep inside `kind create cluster`.
 check_podman_prerequisites() {

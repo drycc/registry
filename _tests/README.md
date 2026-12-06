@@ -8,11 +8,14 @@ shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `kind_load_image`, `install_storage_fixture`, `build_and_load`,
 `install_chart`, `wait_registry_ready`, `registry_pod_exec`,
 `registry_unauthenticated_401`, `registry_credentials`,
-`port_forward_registry`, `stop_port_forward`, `restart_port_forward`, and
-`assert_v2_status`), mirroring the Passport/Gateway harness
+`port_forward_registry`, `stop_port_forward`, `restart_port_forward`,
+`assert_v2_status`, `push_test_image`, `pull_test_image`,
+`registry_catalog_has`, `registry_tag_has`, `registry_path_exists`, and
+`registry_path_listing`), mirroring the Passport/Gateway harness
 conventions.
 
-The core scenario registry holds `install` and `auth`.
+The core scenario registry holds `install`, `auth`, `push-pull`, and
+`persistence`.
 
 `install`: build and preload the images,
 install the RustFS storage fixture and the registry chart in its default
@@ -51,6 +54,56 @@ expected/actual code and headers (never the request credential):
 `auth` runs after `install` in the core profile and depends on the chart
 being installed; `E2E_ONLY=auth` therefore requires an already-installed
 (reused) cluster.
+
+`push-pull`: push and pull a real image through the same host forward and
+verify the storage backend. `push_test_image` pulls the tag-pinned
+`E2E_TEST_IMAGE` (default `docker.io/hashicorp/http-echo:0.2.3`, the
+Gateway E2E image) on the host with the exists-or-pull convention, retags
+it to `127.0.0.1:15000/e2e:v1`, pushes with
+`podman push --creds <registry-secret credentials> --tls-verify=false
+--digestfile <tmp>/registry-pushed-digest` (the credentials are never
+printed), and records the pushed manifest digest from the digest file
+into `REGISTRY_PUSHED_DIGEST`. The digest file — not a local
+`podman inspect` — is authoritative: podman can recompress blobs on push,
+so the local image's `.Digest` may differ from the manifest the registry
+actually stores (verified against the stored revision link). Four
+assertions follow:
+
+- `GET /v2/_catalog` (authenticated) lists `e2e` — exact JSON membership
+  via `registry_catalog_has`, never a substring match;
+- `GET /v2/e2e/tags/list` contains `v1` (`registry_tag_has`; a null `tags`
+  field matches nothing);
+- stored objects exist under
+  `registry/docker/registry/v2/repositories/e2e` in the RustFS bucket,
+  listed with
+  `/opt/drycc/rclone/bin/rclone lsf storage:registry/<prefix>`
+  (`registry_path_exists`; the absolute path is required for the same
+  reason as the install bucket assertion, and `lsf` exits 0 with empty
+  output for an absent prefix, so existence means a non-empty listing).
+  The leading `registry/` segment is the S3 rootdirectory `main.go` sets
+  (`REGISTRY_STORAGE_S3_ROOTDIRECTORY="/registry"`), ahead of the standard
+  distribution `docker/registry/v2` layout;
+- `podman pull --creds ... --tls-verify=false 127.0.0.1:15000/e2e:v1`
+  succeeds and the pulled manifest digest equals the pushed one
+  (`pull_test_image`).
+
+`persistence`: prove the pushed image survives a registry pod replacement
+(the RustFS fixture keeps its data; only the registry pod is disposable).
+The scenario captures the sorted recursive object listing under
+`registry/docker/registry/v2/repositories/e2e` (`registry_path_listing`,
+`rclone lsf --recursive`), deletes the registry pod
+(`kubectl delete pod -l app=drycc-registry`), waits for the Deployment
+rollout plus a bounded pod-level Ready wait (rollout status can briefly
+report the stale pre-deletion status), re-establishes the port-forward
+(`restart_port_forward` — the old tunnel died with the pod), and asserts
+the listing is unchanged and the image pulls back with the same manifest
+digest. When run alone on a reused cluster (`E2E_ONLY=persistence`) it
+pushes the test image first if this process has no recorded digest.
+
+`push-pull` and `persistence` run after `auth` in the core profile and
+depend on the chart being installed; `E2E_ONLY=push-pull` /
+`E2E_ONLY=persistence` therefore require an already-installed (reused)
+cluster.
 
 ### Build, preload, and chart install
 
@@ -157,7 +210,9 @@ make test-e2e             # PROFILE=core
 make test-e2e-extended    # PROFILE=extended
 _tests/registry-e2e.sh --list
 _tests/registry-e2e.sh --only install
-_tests/registry-e2e.sh --only auth   # needs an installed (reused) cluster
+_tests/registry-e2e.sh --only auth         # needs an installed (reused) cluster
+_tests/registry-e2e.sh --only push-pull    # needs an installed (reused) cluster
+_tests/registry-e2e.sh --only persistence # needs an installed (reused) cluster
 ```
 
 Environment:
@@ -170,6 +225,9 @@ Environment:
 - `RUSTFS_IMAGE` — RustFS fixture image preloaded into kind (default: the
   digest-pinned `docker.io/rustfs/rustfs:1.0.7` above). A tag-only override
   uses the exists-or-pull preload path.
+- `E2E_TEST_IMAGE` — image pushed/pulled by `push-pull` and `persistence`
+  (default: the tag-pinned `docker.io/hashicorp/http-echo:0.2.3`, the
+  Gateway E2E image; pulled on the host, never in-cluster).
 - `VERSION` — registry image tag built and installed (default:
   `e2e-<git short sha>-<epoch>`, unique per run).
 - `CODENAME` — base image codename passed to `make podman-build`
@@ -190,6 +248,7 @@ bash _tests/test_e2e_lib.sh
 
 Runs with host bash only: fake `kind`/`kubectl`/`helm`/`podman`/`make`/`curl`
 executables record their arguments (the fake `curl` redacts any `-u`
+credential and the fake push/pull `podman` redacts any `--creds`
 credential), so no cluster is created and no image is pulled. Covers
 missing-tool failure, cluster naming, cleanup surgery
 (including the inherited-KUBECONFIG case, the never-blanket-delete
@@ -213,6 +272,19 @@ Secret; `port_forward_registry` forwards `15000:5000`, waits, records and
 stops the PID; `restart_port_forward` kills the old forward and starts a
 new one; `assert_v2_status` accepts the expected status, captures headers,
 and reports code/headers on failure without leaking the `-u` credential),
+the push/pull helpers (`push_test_image` pulls the pinned echo image with
+the exists-or-pull convention, retags to `127.0.0.1:15000/e2e:v1`, pushes
+with redacted `--creds` and `--tls-verify=false`, records the pushed
+manifest digest from `--digestfile`, and fails loudly on pull/push error,
+a missing digest file, or a bad digest;
+`pull_test_image` pulls back with redacted creds and fails on a digest
+mismatch, a missing pushed digest, or a pull error;
+`registry_catalog_has`/`registry_tag_has` match exact JSON membership and
+reject null tags, curl errors, and invalid JSON without leaking the
+credential; `registry_path_exists` requires a non-empty listing via
+rclone's absolute path; `registry_path_listing` lists recursively and
+sorts; static checks wire the scenarios to the pod replacement by app
+label, the Ready re-wait, and the forward restart),
 static checks on `rustfs.yaml` (Service/Secret wiring, image
 pin, readiness probe, emptyDir, no bucket pre-creation) and `values.yaml`
 (default on-cluster storage mode, fixed credentials), and the
