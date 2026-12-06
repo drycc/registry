@@ -494,7 +494,7 @@ plus the standalone redirect scenario and the full extended profile, each on
 a fresh disposable cluster:
 
 - **Date:** 2026-12-06
-- **Commit:** `PENDING` (branch `feat/registry-e2e`)
+- **Commit:** `5e8e168` (branch `feat/registry-e2e`)
 - **Runner:** 16 CPUs, 63502136 kB RAM; rootless podman on cgroup v2
 - **Tools:** kind v0.33.0 (go1.26.7 linux/amd64), podman 5.8.1,
   kubectl client v1.36.1, helm v4.2.0+g0646808
