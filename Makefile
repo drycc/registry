@@ -11,7 +11,7 @@ include includes.mk versioning.mk
 # the filepath to this repository, relative to $GOPATH/src
 REPO_PATH = github.com/drycc/registry
 
-SHELL_SCRIPTS = $(wildcard rootfs/bin/* _scripts/*.sh contrib/ci/*.sh)
+SHELL_SCRIPTS = $(wildcard rootfs/bin/* _scripts/*.sh contrib/ci/*.sh _tests/*.sh)
 
 # The following variables describe the containerized development environment
 # and other build options
