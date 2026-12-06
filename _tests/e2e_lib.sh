@@ -958,6 +958,15 @@ dump_diagnostics() {
       > "$dir/events.txt" 2>&1
     tail -n 20 "$dir/namespace-resources.txt" >&2
     tail -n 20 "$dir/events.txt" >&2
+    # Client-side logs (e.g. the containerized redirect pull) live only under
+    # $E2E_TMP; without collecting them a CI failure is undiagnosable.
+    local log_file
+    for log_file in "$E2E_TMP"/*pull*.log; do
+      [ -f "$log_file" ] || continue
+      cp "$log_file" "$dir/" 2> /dev/null
+      echo "--- $(basename "$log_file") (tail) ---" >&2
+      tail -n 40 "$log_file" >&2
+    done
   fi
 }
 
