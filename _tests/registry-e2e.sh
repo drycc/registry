@@ -47,8 +47,11 @@ export PATH="$E2E_TMP/bin:$PATH"
 # the RustFS storage fixture and the registry chart in its default
 # on-cluster storage mode, and asserts the install contract: Deployment
 # Ready, the init-created bucket, the htpasswd file, and the 401 Basic
-# challenge on unauthenticated /v2/.
-CORE_SCENARIOS=(install)
+# challenge on unauthenticated /v2/. `auth` verifies the htpasswd Basic
+# challenge end-to-end through a local port-forward: unauthenticated /v2/
+# answers 401 with the Basic realm, a wrong password answers 401, and the
+# chart's registry-secret credentials answer 200 with body {}.
+CORE_SCENARIOS=(install auth)
 EXTENDED_SCENARIOS=()
 
 scenario_install() {
@@ -72,6 +75,38 @@ scenario_install() {
   log "assert unauthenticated GET /v2/ returns 401 with Basic realm=basic-realm"
   wait_for 60 registry_unauthenticated_401 \
     || fail 'unauthenticated GET /v2/ did not return 401 with WWW-Authenticate: Basic realm="basic-realm"'
+}
+
+# scenario_auth: htpasswd Basic authentication through a host port-forward.
+# Credentials come from the chart's registry-secret (registry_credentials)
+# and are never printed — not in logs, not in failure messages.
+scenario_auth() {
+  registry_credentials
+  port_forward_registry
+
+  log "assert unauthenticated GET /v2/ returns 401 with Basic realm=basic-realm"
+  local headers
+  headers=$(assert_v2_status 401) \
+    || fail 'unauthenticated GET /v2/ did not return 401'
+  printf '%s' "$headers" | grep -Fqi 'WWW-Authenticate: Basic realm="basic-realm"' \
+    || fail "unauthenticated /v2/ 401 missing the Basic realm challenge; headers:
+$headers"
+
+  log "assert GET /v2/ with a wrong password returns 401"
+  assert_v2_status 401 -u "$REGISTRY_USERNAME:wrong-password-e2e" > /dev/null \
+    || fail 'GET /v2/ with a wrong password did not return 401'
+
+  log "assert GET /v2/ with the registry-secret credentials returns 200 and {}"
+  assert_v2_status 200 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" > /dev/null \
+    || fail 'GET /v2/ with the registry-secret credentials did not return 200'
+  local body
+  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" "$REGISTRY_V2_URL") \
+    || fail 'authenticated GET /v2/ body request failed'
+  # The API base endpoint answers with the empty JSON object; tolerate the
+  # trailing newline some encoders emit, never any other content.
+  body=${body//$'\r'/}
+  body=${body//$'\n'/}
+  [ "$body" = '{}' ] || fail "authenticated GET /v2/ body: expected {}, got: $body"
 }
 
 selected_scenarios() {

@@ -6,11 +6,15 @@
 shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `e2e_cluster_name`, `setup_kind`, `cleanup`, `dump_diagnostics`,
 `kind_load_image`, `install_storage_fixture`, `build_and_load`,
-`install_chart`, `wait_registry_ready`, `registry_pod_exec`, and
-`registry_unauthenticated_401`), mirroring the Passport/Gateway harness
+`install_chart`, `wait_registry_ready`, `registry_pod_exec`,
+`registry_unauthenticated_401`, `registry_credentials`,
+`port_forward_registry`, `stop_port_forward`, `restart_port_forward`, and
+`assert_v2_status`), mirroring the Passport/Gateway harness
 conventions.
 
-The core scenario registry holds `install`: build and preload the images,
+The core scenario registry holds `install` and `auth`.
+
+`install`: build and preload the images,
 install the RustFS storage fixture and the registry chart in its default
 on-cluster storage mode, then assert the install contract with bounded
 waits — the registry Deployment is Ready, the `registry` bucket exists
@@ -22,6 +26,31 @@ the htpasswd file exists and is non-empty in the pod (presence only; its
 contents and the password are never printed), and an unauthenticated
 in-pod `GET /v2/` returns 401 with `WWW-Authenticate: Basic
 realm="basic-realm"`.
+
+`auth`: verify the htpasswd Basic challenge end-to-end from the host
+through a `kubectl port-forward` of the registry Deployment
+(`127.0.0.1:15000 -> 5000`). `registry_credentials` reads the
+`username`/`password` from the chart's `registry-secret` in
+`drycc-registry` (base64-decoded, never printed; fails loudly when the
+Secret is unreadable or either value is empty). The forward targets the
+Deployment because the `drycc-registry` Service is headless and declares
+no ports, so a service forward cannot resolve a service port.
+`port_forward_registry` records the forward PID (stopped by `cleanup` and
+re-established by `restart_port_forward`) and waits until `/v2/` answers
+with any HTTP status. Three assertions follow, each capturing response
+headers with `curl -sS -D - -o /dev/null` and failing with the
+expected/actual code and headers (never the request credential):
+
+- unauthenticated `GET /v2/` → **401** with `WWW-Authenticate: Basic
+  realm="basic-realm"` (case-insensitive header match; Go canonicalizes
+  the header to `Www-Authenticate` on the wire);
+- `GET /v2/` with a **wrong password** → **401**;
+- `GET /v2/` with the **registry-secret credentials** → **200** and body
+  `{}` (the empty JSON object; a trailing newline is tolerated).
+
+`auth` runs after `install` in the core profile and depends on the chart
+being installed; `E2E_ONLY=auth` therefore requires an already-installed
+(reused) cluster.
 
 ### Build, preload, and chart install
 
@@ -128,6 +157,7 @@ make test-e2e             # PROFILE=core
 make test-e2e-extended    # PROFILE=extended
 _tests/registry-e2e.sh --list
 _tests/registry-e2e.sh --only install
+_tests/registry-e2e.sh --only auth   # needs an installed (reused) cluster
 ```
 
 Environment:
@@ -158,11 +188,13 @@ orchestrator maps them to `scenario_<underscored>` functions.
 bash _tests/test_e2e_lib.sh
 ```
 
-Runs with host bash only: fake `kind`/`kubectl`/`helm`/`podman`/`make`
-executables record their arguments, so no cluster is created and no image
-is pulled. Covers missing-tool failure, cluster naming, cleanup surgery
-(including the inherited-KUBECONFIG case and the never-blanket-delete
-guarantee), the podman provider/cgroup preflight, host kind/helm version
+Runs with host bash only: fake `kind`/`kubectl`/`helm`/`podman`/`make`/`curl`
+executables record their arguments (the fake `curl` redacts any `-u`
+credential), so no cluster is created and no image is pulled. Covers
+missing-tool failure, cluster naming, cleanup surgery
+(including the inherited-KUBECONFIG case, the never-blanket-delete
+guarantee, and stopping the recorded port-forward), the podman
+provider/cgroup preflight, host kind/helm version
 acceptance and recording (kind v0.33.0, helm v3.22.1) plus helm v2
 rejection, `install_storage_fixture` (digest pull, re-tag, archive preload,
 namespace ensure, apply, rollout wait, and the tag-only override path),
@@ -175,7 +207,13 @@ storage overrides, loud failure when VERSION is unset),
 `wait_registry_ready`, `registry_pod_exec` (plus the scenario's
 absolute-path rclone bucket assertion), `registry_unauthenticated_401`
 (401 + Basic realm acceptance; 200, missing/wrong realm, and curl failure
-rejection), static checks on `rustfs.yaml` (Service/Secret wiring, image
+rejection), the auth helpers (`registry_credentials` reads and decodes
+`registry-secret` without printing and fails loudly on an empty/unreadable
+Secret; `port_forward_registry` forwards `15000:5000`, waits, records and
+stops the PID; `restart_port_forward` kills the old forward and starts a
+new one; `assert_v2_status` accepts the expected status, captures headers,
+and reports code/headers on failure without leaking the `-u` credential),
+static checks on `rustfs.yaml` (Service/Secret wiring, image
 pin, readiness probe, emptyDir, no bucket pre-creation) and `values.yaml`
 (default on-cluster storage mode, fixed credentials), and the
 orchestrator `--list`/unknown-scenario behavior.

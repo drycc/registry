@@ -44,6 +44,14 @@
 #     registry_pod_exec execs into deploy/drycc-registry in the fixed
 #     namespace; registry_unauthenticated_401 accepts only a 401 with the
 #     Basic realm="basic-realm" challenge (case-insensitive header match).
+#   - registry_credentials reads username/password from registry-secret
+#     (base64-decoded), never prints them, and fails loudly when empty or
+#     unreadable; port_forward_registry forwards 15000:5000 in the
+#     background, waits for /v2/, records the PID; restart_port_forward
+#     kills and re-runs it; cleanup stops the recorded forward;
+#     assert_v2_status captures headers with `curl -sS -D - -o /dev/null`,
+#     accepts only the expected status, and reports code/headers on failure
+#     without leaking the -u credential.
 #   - registry-e2e.sh --list matches the scenario registry for both
 #     PROFILE=core and PROFILE=extended, and unknown scenarios fail.
 
@@ -924,6 +932,213 @@ check "registry_unauthenticated_401 accepts 401 with Basic realm=basic-realm" \
 check "registry_unauthenticated_401 rejects 200, missing/wrong realm, curl failure" \
   registry_unauthenticated_401_rejects_other_responses
 
+# ------------------------------------------------------------- auth helpers
+
+# make_auth_sandbox <dir>: extend the install sandbox with the fakes the
+# auth helpers need: kubectl `get secret registry-secret` (base64 of
+# FAKE_REGISTRY_USERNAME/PASSWORD), kubectl `port-forward` (a background
+# process that records its live PID in pf.pid then stays alive), and a host
+# `curl` whose response headers/body/status are canned via FAKE_CURL_*.
+# The curl readiness probe (`-o /dev/null` without `-D`, as port_forward_registry
+# uses) succeeds only while a live forward is recorded, so wait_for cannot
+# return before the forward has started and logged — mirroring real tunnel
+# readiness. The fake curl redacts any -u credential in its invocation log
+# so test secrets never land in a log file.
+make_auth_sandbox() {
+  local dir=$1
+  make_install_sandbox "$dir"
+  ln -sf "$(command -v base64)" "$dir/base64"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "secret" ]; then
+  case "\$*" in
+    *'{.data.username}'*) printf '%s' "\${FAKE_REGISTRY_USERNAME-test-user}" | base64 | tr -d '\n' ;;
+    *'{.data.password}'*) printf '%s' "\${FAKE_REGISTRY_PASSWORD-test-password}" | base64 | tr -d '\n' ;;
+  esac
+  exit "\${FAKE_SECRET_GET_STATUS:-0}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "port-forward" ]; then
+  printf '%s\n' "\$\$" > "$dir/pf.pid"
+  exec sleep "\${FAKE_PORT_FORWARD_SLEEP:-30}"
+fi
+exit 0
+EOF
+  cat > "$dir/curl" << EOF
+#!/usr/bin/env bash
+logged=()
+redact=0
+for a in "\$@"; do
+  if [ "\$redact" = 1 ]; then logged+=(REDACTED); redact=0
+  elif [ "\$a" = "-u" ]; then logged+=("\$a"); redact=1
+  else logged+=("\$a"); fi
+done
+printf 'curl %s\n' "\${logged[*]}" >> "$dir/curl.log"
+case " \$* " in
+  *" -D "*) printf '%s' "\${FAKE_CURL_HEADERS:-}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
+  *" -o /dev/null "*)
+    if [ -f "$dir/pf.pid" ] && kill -0 "\$(cat "$dir/pf.pid" 2> /dev/null)" 2> /dev/null; then
+      exit 0
+    fi
+    exit 7 ;;
+  *) printf '%s' "\${FAKE_CURL_BODY:-}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
+esac
+EOF
+  chmod +x "$dir/kubectl" "$dir/curl"
+}
+
+registry_credentials_reads_secret_and_never_prints() {
+  local dir="$TEST_TMP/creds-ok" out
+  make_auth_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_REGISTRY_USERNAME=test-user
+    export FAKE_REGISTRY_PASSWORD=test-password
+    registry_credentials 2>&1
+  ) || return 1
+  # The helper is silent: no log line, no credential, on success.
+  [ -z "$out" ] || return 1
+  (
+    export PATH="$dir"
+    export FAKE_REGISTRY_USERNAME=test-user
+    export FAKE_REGISTRY_PASSWORD=test-password
+    registry_credentials
+    [ "$REGISTRY_USERNAME" = "test-user" ] || exit 1
+    [ "$REGISTRY_PASSWORD" = "test-password" ] || exit 1
+  ) > /dev/null 2>&1 || return 1
+  grep -q "^kubectl -n drycc-registry get secret registry-secret -o jsonpath={.data.username}$" "$dir/kubectl.log" || return 1
+  grep -q "^kubectl -n drycc-registry get secret registry-secret -o jsonpath={.data.password}$" "$dir/kubectl.log"
+}
+
+registry_credentials_fails_on_empty_or_unreadable_secret() {
+  local dir="$TEST_TMP/creds-bad" out status
+  make_auth_sandbox "$dir"
+  # Empty password in the Secret must fail loudly, never silently pass.
+  out=$(
+    export PATH="$dir"
+    export FAKE_REGISTRY_USERNAME=test-user
+    export FAKE_REGISTRY_PASSWORD=
+    registry_credentials 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -qi 'empty' || return 1
+  # A failing kubectl (Secret missing/unreadable) must also fail loudly.
+  out=$(
+    export PATH="$dir"
+    export FAKE_SECRET_GET_STATUS=1
+    registry_credentials 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -qi 'registry-secret' || return 1
+  return 0
+}
+
+port_forward_registry_starts_waits_and_records_pid() {
+  local dir="$TEST_TMP/pf-ok"
+  make_auth_sandbox "$dir"
+  (
+    export PATH="$dir"
+    port_forward_registry
+    pid=$REGISTRY_PORT_FORWARD_PID
+    [ -n "$pid" ] || exit 1
+    kill -0 "$pid" 2> /dev/null || exit 1
+    stop_port_forward
+    ! kill -0 "$pid" 2> /dev/null || exit 1
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl -n drycc-registry port-forward deploy/drycc-registry 15000:5000$' "$dir/kubectl.log"
+}
+
+restart_port_forward_kills_old_and_starts_new() {
+  local dir="$TEST_TMP/pf-restart"
+  make_auth_sandbox "$dir"
+  (
+    export PATH="$dir"
+    port_forward_registry
+    old=$REGISTRY_PORT_FORWARD_PID
+    restart_port_forward
+    new=$REGISTRY_PORT_FORWARD_PID
+    [ -n "$new" ] && [ "$new" != "$old" ] || exit 1
+    ! kill -0 "$old" 2> /dev/null || exit 1
+    kill -0 "$new" 2> /dev/null || exit 1
+    stop_port_forward
+  ) > /dev/null 2>&1 || return 1
+  [ "$(grep -c 'port-forward deploy/drycc-registry 15000:5000' "$dir/kubectl.log")" -eq 2 ]
+}
+
+cleanup_stops_the_port_forward() {
+  local dir="$TEST_TMP/pf-cleanup"
+  make_auth_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-registry-e2e-pf-cleanup
+    KUBECONFIG=""
+    E2E_TMP="$dir"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    port_forward_registry
+    pid=$REGISTRY_PORT_FORWARD_PID
+    cleanup
+    ! kill -0 "$pid" 2> /dev/null || exit 1
+  ) > /dev/null 2>&1
+}
+
+assert_v2_status_accepts_matching_status() {
+  local dir="$TEST_TMP/v2-ok" headers
+  make_auth_sandbox "$dir"
+  headers=$(
+    export PATH="$dir"
+    export FAKE_CURL_HEADERS
+    FAKE_CURL_HEADERS=$(printf 'HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Basic realm="basic-realm"\r\n\r\n')
+    assert_v2_status 401
+  ) || return 1
+  printf '%s' "$headers" | grep -q '401' || return 1
+  grep -q 'curl -sS -D - -o /dev/null' "$dir/curl.log"
+}
+
+assert_v2_status_rejects_wrong_status_and_curl_failure() {
+  local dir="$TEST_TMP/v2-bad" err
+  make_auth_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_HEADERS='HTTP/1.1 200 OK'
+    assert_v2_status 401
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS=7
+    assert_v2_status 401
+  ) > /dev/null 2>&1 && return 1
+  # The failure message carries the expected/actual code and the response
+  # headers, but never the request credential passed via -u.
+  err=$(
+    export PATH="$dir"
+    export FAKE_CURL_HEADERS
+    FAKE_CURL_HEADERS=$(printf 'HTTP/1.1 200 OK\r\n\r\n')
+    assert_v2_status 401 -u test-user:test-password 2>&1 > /dev/null
+  )
+  printf '%s' "$err" | grep -q 'expected HTTP 401' || return 1
+  printf '%s' "$err" | grep -q '200' || return 1
+  ! printf '%s' "$err" | grep -q 'test-password' || return 1
+  return 0
+}
+
+check "registry_credentials reads registry-secret and never prints credentials" \
+  registry_credentials_reads_secret_and_never_prints
+check "registry_credentials fails loudly on an empty or unreadable secret" \
+  registry_credentials_fails_on_empty_or_unreadable_secret
+check "port_forward_registry forwards 15000:5000, waits, records and stops the PID" \
+  port_forward_registry_starts_waits_and_records_pid
+check "restart_port_forward kills the old forward and starts a new one" \
+  restart_port_forward_kills_old_and_starts_new
+check "cleanup stops the recorded port-forward" \
+  cleanup_stops_the_port_forward
+check "assert_v2_status accepts the expected status and captures headers" \
+  assert_v2_status_accepts_matching_status
+check "assert_v2_status rejects wrong status/curl failure without leaking credentials" \
+  assert_v2_status_rejects_wrong_status_and_curl_failure
+
 # ------------------------------------------------------- fixture static checks
 
 # The fixture must wire exactly what the chart's on-cluster storage mode
@@ -1002,7 +1217,8 @@ orchestrator_list_ok() {
   out=$(E2E_KEEP=1 bash "$SCRIPT_DIR/registry-e2e.sh" --list 2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = "install" ]
+  [ "$out" = "install
+auth" ]
 }
 
 orchestrator_extended_list_ok() {
@@ -1011,7 +1227,8 @@ orchestrator_extended_list_ok() {
     2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = "install" ]
+  [ "$out" = "install
+auth" ]
 }
 
 orchestrator_unknown_scenario_fails() {

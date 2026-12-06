@@ -213,6 +213,89 @@ registry_unauthenticated_401() {
   printf '%s' "$headers" | grep -Fqi 'WWW-Authenticate: Basic realm="basic-realm"'
 }
 
+# ------------------------------------------------------------- auth helpers
+
+# Host endpoint the auth scenario reaches the registry through. The forward
+# targets the Deployment: the drycc-registry Service is headless and declares
+# no ports, so `kubectl port-forward svc/...` cannot resolve a service port.
+REGISTRY_LOCAL_PORT=15000
+REGISTRY_V2_URL=http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/
+REGISTRY_PORT_FORWARD_PID=
+
+# registry_credentials: read the chart's registry-secret username/password
+# (base64-decoded) into REGISTRY_USERNAME/REGISTRY_PASSWORD. The values are
+# never printed; fail loudly when the Secret is unreadable or either is empty.
+# shellcheck disable=SC2034  # REGISTRY_USERNAME/PASSWORD read by scenario_auth
+registry_credentials() {
+  local raw username password
+  raw=$(kubectl -n "$REGISTRY_NAMESPACE" get secret registry-secret \
+    -o jsonpath='{.data.username}') \
+    || fail "could not read username from registry-secret in $REGISTRY_NAMESPACE"
+  username=$(printf '%s' "$raw" | base64 -d) \
+    || fail "could not decode username from registry-secret in $REGISTRY_NAMESPACE"
+  raw=$(kubectl -n "$REGISTRY_NAMESPACE" get secret registry-secret \
+    -o jsonpath='{.data.password}') \
+    || fail "could not read password from registry-secret in $REGISTRY_NAMESPACE"
+  password=$(printf '%s' "$raw" | base64 -d) \
+    || fail "could not decode password from registry-secret in $REGISTRY_NAMESPACE"
+  if [ -z "$username" ] || [ -z "$password" ]; then
+    fail "registry-secret in $REGISTRY_NAMESPACE has an empty username or password"
+  fi
+  REGISTRY_USERNAME=$username
+  REGISTRY_PASSWORD=$password
+}
+
+# port_forward_registry: forward the registry API to the host in the
+# background and wait until /v2/ answers with any HTTP status (the
+# unauthenticated 401 proves the tunnel works). Records the PID so cleanup
+# and restart_port_forward can stop it.
+port_forward_registry() {
+  log "port-forward registry 127.0.0.1:$REGISTRY_LOCAL_PORT -> 5000"
+  kubectl -n "$REGISTRY_NAMESPACE" port-forward deploy/drycc-registry \
+    "$REGISTRY_LOCAL_PORT:5000" > "$E2E_TMP/port-forward-registry.log" 2>&1 &
+  REGISTRY_PORT_FORWARD_PID=$!
+  if ! wait_for 60 curl -s -o /dev/null --max-time 5 "$REGISTRY_V2_URL"; then
+    fail "registry did not become reachable at $REGISTRY_V2_URL (port-forward log: $E2E_TMP/port-forward-registry.log)"
+  fi
+}
+
+# stop_port_forward: kill and reap the recorded forward, if any.
+stop_port_forward() {
+  if [ -n "${REGISTRY_PORT_FORWARD_PID:-}" ]; then
+    kill "$REGISTRY_PORT_FORWARD_PID" 2> /dev/null || true
+    wait "$REGISTRY_PORT_FORWARD_PID" 2> /dev/null || true
+    REGISTRY_PORT_FORWARD_PID=
+  fi
+}
+
+# restart_port_forward: stop the current forward and establish a fresh one.
+restart_port_forward() {
+  stop_port_forward
+  port_forward_registry
+}
+
+# assert_v2_status <expected> [curl-args...]: GET /v2/ through the local
+# forward with `curl -sS -D - -o /dev/null`, print the response headers on
+# stdout, and verify the status code. On a mismatch or curl failure, report
+# the expected/actual code and the response headers on stderr and return 1.
+# The curl arguments (which may carry a -u credential) are never printed.
+assert_v2_status() {
+  local expected=$1
+  shift
+  local headers status
+  if ! headers=$(curl -sS -D - -o /dev/null --max-time 10 "$@" "$REGISTRY_V2_URL"); then
+    printf 'curl request to %s failed\n' "$REGISTRY_V2_URL" >&2
+    return 1
+  fi
+  status=$(printf '%s\n' "$headers" | awk 'NR == 1 { print $2 }')
+  if [ "$status" != "$expected" ]; then
+    printf 'expected HTTP %s from %s, got %s\n%s\n' \
+      "$expected" "$REGISTRY_V2_URL" "${status:-none}" "$headers" >&2
+    return 1
+  fi
+  printf '%s\n' "$headers"
+}
+
 # Rootless podman needs cgroup v2 (with user delegation) for kind nodes;
 # fail loudly here instead of deep inside `kind create cluster`.
 check_podman_prerequisites() {
@@ -305,6 +388,7 @@ dump_diagnostics() {
 
 cleanup() {
   set +e
+  stop_port_forward
   if [ "${E2E_KEEP:-0}" != "1" ] && [ "${E2E_REUSE:-0}" != "1" ] && [ -n "${CLUSTER:-}" ]; then
     # Delete only the cluster this run created; never `kind delete clusters`.
     kind delete cluster --name "$CLUSTER" --kubeconfig "${KUBECONFIG:-}" 2> /dev/null
