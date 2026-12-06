@@ -339,10 +339,11 @@ restart_port_forward() {
 # Host endpoint for the RustFS storage fixture. With the storage redirect
 # enabled, a blob GET answers 307 with a Location pointing at the in-cluster
 # S3 endpoint (http://drycc-storage:9000). To let a host-side client follow that
-# redirect, the fixture Service is forwarded to the host loopback and the
-# `drycc-storage` name is mapped to 127.0.0.1 for the pulling client (see
-# pull_image_ref_redirected). The drycc-storage Service declares port 9000, so
-# a service forward resolves (unlike the headless registry Service).
+# redirect, the fixture Service is forwarded to the host loopback and curl
+# maps the `drycc-storage` name to 127.0.0.1 with --resolve (see
+# verify_redirected_blob); no hosts file manipulation or root is needed. The
+# drycc-storage Service declares port 9000, so a service forward resolves
+# (unlike the headless registry Service).
 STORAGE_LOCAL_PORT=9000
 STORAGE_PORT_FORWARD_PID=
 
@@ -527,61 +528,129 @@ registry_blob_headers() {
     "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/blobs/$digest"
 }
 
-# Client image for the redirected pull. The host podman cannot resolve the
-# in-cluster `drycc-storage` DNS name the 307 Location points at (and editing
-# /etc/hosts needs root, which a headless CI agent lacks), so the pull runs in a
-# container that shares the host network (reaching both host port-forwards) with
-# a bind-mounted /etc/hosts mapping drycc-storage -> 127.0.0.1. The inner podman
-# uses the vfs driver so it needs no privileged mounts. Overridable for dev.
-E2E_REDIRECT_PULL_IMAGE=${E2E_REDIRECT_PULL_IMAGE:-quay.io/podman/stable:latest}
-
-# registry_redirect_hosts_file: build a hosts overlay (a copy of /etc/hosts plus
-# `127.0.0.1 drycc-storage`) and print its path. Bind-mounted over /etc/hosts in
-# the pull container so the redirect target resolves to the host loopback where
-# port_forward_storage listens.
-registry_redirect_hosts_file() {
-  local f="$E2E_TMP/redirect-hosts"
-  cp /etc/hosts "$f" || return 1
-  printf '127.0.0.1 drycc-storage\n' >> "$f"
-  printf '%s' "$f"
-}
-
-# pull_image_ref_redirected <tag> <expected-digest>: pull the forward reference
-# back while the storage redirect is enabled, proving a real client follows the
-# 307 to RustFS and the manifest digest is unchanged. Requires port_forward_storage
-# active (127.0.0.1:9000). The pull runs in a host-network container with the
-# hosts overlay; credentials are passed via the environment (never on the command
-# line, never printed). The inner podman pull+inspect share one ephemeral vfs
-# store, so the inspected digest is the pulled manifest's.
-pull_image_ref_redirected() {
-  local tag=$1 expected=$2 pulled hosts ref
-  ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$tag"
-  [ -n "$expected" ] \
-    || fail "no pushed digest recorded for $ref; the push must run first"
-  hosts=$(registry_redirect_hosts_file) \
-    || fail "could not build the redirect hosts overlay"
-  podman image exists "$E2E_REDIRECT_PULL_IMAGE" || podman pull "$E2E_REDIRECT_PULL_IMAGE" \
-    || fail "could not pull the redirect pull-client image $E2E_REDIRECT_PULL_IMAGE"
-  log "pull $ref through the storage redirect (containerized podman, host network)"
-  pulled=$(
-    export REGISTRY_USERNAME REGISTRY_PASSWORD E2E_PULL_REF="$ref"
-    podman run --rm --network host \
-      -v "$hosts:/etc/hosts:ro" \
-      -e REGISTRY_USERNAME -e REGISTRY_PASSWORD -e E2E_PULL_REF \
-      "$E2E_REDIRECT_PULL_IMAGE" \
-      bash -c 'podman --storage-driver vfs pull --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" --tls-verify=false "$E2E_PULL_REF" >&2 && podman --storage-driver vfs inspect --format "{{.Digest}}" "$E2E_PULL_REF"' \
-      2> "$E2E_TMP/redirect-pull.log"
-  ) || fail "containerized podman pull of $ref failed (log: $E2E_TMP/redirect-pull.log)"
-  if [ "$pulled" != "$expected" ]; then
-    fail "redirected pull digest $pulled does not match pushed digest $expected"
+# registry_manifest_blob_digests <repo> <manifest-digest>: GET the stored
+# manifest through the forward (credentials, OCI+Docker Accept) and print the
+# config blob digest followed by the unique layer blob digests, one per line,
+# parsed with python3 stdlib JSON. Every digest must be sha256 (the byte
+# verification hashes with sha256sum); an empty list, a non-sha256 digest, or a
+# curl/JSON error fails loudly. The manifest body carries no credentials and is
+# printed on a parse failure for diagnostics; the -u credential is never printed.
+registry_manifest_blob_digests() {
+  local repo=$1 digest=$2 body digests
+  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest") || return 1
+  if ! digests=$(printf '%s' "$body" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+digests = []
+config = (data.get("config") or {}).get("digest")
+if config:
+    digests.append(config)
+for layer in data.get("layers") or []:
+    d = layer.get("digest")
+    if d and d not in digests:
+        digests.append(d)
+if not digests:
+    sys.exit("manifest carries no config or layer blob digests")
+for d in digests:
+    if not d.startswith("sha256:"):
+        sys.exit("manifest blob digest is not sha256: " + d)
+sys.stdout.write("\n".join(digests))
+'); then
+    printf 'could not parse blob digests from manifest %s; body: %s\n' "$digest" "$body" >&2
+    return 1
   fi
-  log "redirected pull manifest digest matches the pushed digest"
+  printf '%s\n' "$digests"
 }
 
-# pull_test_image_redirected: pull e2e:v1 back through the storage redirect and
-# compare against REGISTRY_PUSHED_DIGEST.
-pull_test_image_redirected() {
-  pull_image_ref_redirected "$E2E_TEST_TAG" "${REGISTRY_PUSHED_DIGEST:-}"
+# fetch_blob_verified <expected-digest> <output-file> <url> [curl-args...]:
+# fetch <url> with `curl -sS -o <output-file> -w '%{http_code}'`, require a
+# final HTTP 200, and require the body's sha256 (sha256sum) to equal
+# <expected-digest>. This is the byte-level blob assertion: a 200 alone never
+# proves the redirect target served the right bytes. The extra curl arguments
+# may carry a -u credential and are never printed; failure messages carry only
+# the URL, the status, and the digests.
+fetch_blob_verified() {
+  local expected=$1 out=$2 url=$3
+  shift 3
+  local status sum actual
+  if ! status=$(curl -sS --max-time 60 -o "$out" -w '%{http_code}' "$@" "$url"); then
+    printf 'blob fetch from %s failed (curl error)\n' "$url" >&2
+    return 1
+  fi
+  if [ "$status" != "200" ]; then
+    printf 'blob fetch from %s: expected HTTP 200, got %s\n' "$url" "${status:-none}" >&2
+    return 1
+  fi
+  sum=$(sha256sum "$out") || {
+    printf 'could not hash the fetched blob body %s\n' "$out" >&2
+    return 1
+  }
+  actual="sha256:${sum%% *}"
+  if [ "$actual" != "$expected" ]; then
+    printf 'blob from %s: body sha256 %s does not match the blob digest %s\n' \
+      "$url" "$actual" "$expected" >&2
+    return 1
+  fi
+}
+
+# registry_redirect_location <repo> <digest>: GET the blob headers through the
+# forward (registry_blob_headers, credentials) while the redirect is enabled,
+# require HTTP 307 with a Location pointing at the RustFS endpoint
+# (drycc-storage:9000), and print the Location URL. The header scan is
+# case-insensitive and CRLF-tolerant. On any failure, report the status/headers
+# on stderr (they carry no registry credential) and return 1.
+registry_redirect_location() {
+  local repo=$1 digest=$2 headers status url
+  headers=$(registry_blob_headers "$repo" "$digest") || return 1
+  status=$(printf '%s\n' "$headers" | awk 'NR == 1 { print $2 }')
+  if [ "$status" != "307" ]; then
+    printf 'blob GET for %s %s: expected HTTP 307, got %s\n%s\n' \
+      "$repo" "$digest" "${status:-none}" "$headers" >&2
+    return 1
+  fi
+  url=$(printf '%s\n' "$headers" \
+    | awk 'tolower($0) ~ /^location:/ { sub(/^[^:]*:[ \t]*/, ""); sub(/\r$/, ""); print; exit }')
+  if [ -z "$url" ]; then
+    printf 'blob GET for %s %s: 307 without a Location header\n%s\n' \
+      "$repo" "$digest" "$headers" >&2
+    return 1
+  fi
+  case "$url" in
+    *drycc-storage:9000*) ;;
+    *)
+      printf 'redirect Location does not point at the RustFS endpoint: %s\n' "$url" >&2
+      return 1
+      ;;
+  esac
+  printf '%s' "$url"
+}
+
+# verify_redirected_blob <repo> <digest>: with the storage redirect enabled and
+# port_forward_storage active (127.0.0.1:9000), prove the registry redirects to
+# RustFS and the exact blob bytes are served, twice over:
+#   1. chain fetch through the registry forward with -L --resolve
+#      drycc-storage:9000:127.0.0.1 — curl follows the 307 to the forwarded
+#      RustFS endpoint (the --resolve mapping keeps Host: drycc-storage:9000,
+#      so the presigned signature still validates) and the final 200 body must
+#      sha256-match the blob digest;
+#   2. manual redirect: registry_redirect_location asserts the 307 + RustFS
+#      Location, then the Location is re-fetched with the same --resolve
+#      mapping (no registry credential is sent to the storage target) and the
+#      200 body must sha256-match the same digest.
+# No nested podman, no client image, and no hosts manipulation: curl --resolve
+# replaces the environment-fragile host-network pull container entirely.
+verify_redirected_blob() {
+  local repo=$1 digest=$2 hex location
+  hex=${digest#sha256:}
+  fetch_blob_verified "$digest" "$E2E_TMP/blob-$hex.chain" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/blobs/$digest" \
+    -L --resolve "drycc-storage:9000:127.0.0.1" \
+    -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" || return 1
+  location=$(registry_redirect_location "$repo" "$digest") || return 1
+  fetch_blob_verified "$digest" "$E2E_TMP/blob-$hex.target" "$location" \
+    --resolve "drycc-storage:9000:127.0.0.1" || return 1
 }
 
 # ---------------------------------------------------------- proxy helpers
@@ -958,8 +1027,8 @@ dump_diagnostics() {
       > "$dir/events.txt" 2>&1
     tail -n 20 "$dir/namespace-resources.txt" >&2
     tail -n 20 "$dir/events.txt" >&2
-    # Client-side logs (e.g. the containerized redirect pull) live only under
-    # $E2E_TMP; without collecting them a CI failure is undiagnosable.
+    # Any client-side logs written under $E2E_TMP are collected here; without
+    # them a CI failure whose detail never reached stdout is undiagnosable.
     local log_file
     for log_file in "$E2E_TMP"/*pull*.log; do
       [ -f "$log_file" ] || continue

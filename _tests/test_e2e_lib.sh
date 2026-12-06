@@ -92,14 +92,22 @@
 #     reads the server process env (not the container printenv);
 #     registry_blob_headers captures the 307/200 blob response; port_forward_storage
 #     forwards svc/drycc-storage 9000:9000 (stopped by cleanup);
-#     pull_test_image_redirected pulls via a host-network container with a
-#     drycc-storage hosts overlay and redacted env credentials, failing on a
-#     digest mismatch/pull error; port_forward_proxy forwards the proxy DaemonSet
-#     15555:8080 (stopped by cleanup); proxy_catalog_has
-#     matches without client credentials and proxy_write_status prints the 403;
-#     values-redirect.yaml equals values.yaml except redirect: "true"; and the
-#     redirect/proxy scenarios wire these helpers. --list extended = core +
-#     redirect proxy.
+#     registry_manifest_blob_digests parses the config + unique layer blob
+#     digests from the stored manifest (stdlib JSON, sha256-only, loud failure
+#     on bad JSON/empty/non-sha256/curl error); fetch_blob_verified requires a
+#     final HTTP 200 whose body sha256 equals the blob digest (fake curl serves
+#     a known body; mismatch/non-200/curl error fail without leaking the -u
+#     credential); registry_redirect_location accepts only a 307 with a
+#     drycc-storage:9000 Location and prints the URL; verify_redirected_blob
+#     fetches the registry-forward chain (-L --resolve) and the manual Location
+#     target (--resolve, no credential to storage), sha256-verifying both, and
+#     fails on bad bytes or a missing redirect; no nested podman client, image,
+#     or hosts overlay remains anywhere in the suite; port_forward_proxy
+#     forwards the proxy DaemonSet 15555:8080 (stopped by cleanup);
+#     proxy_catalog_has matches without client credentials and
+#     proxy_write_status prints the 403; values-redirect.yaml equals values.yaml
+#     except redirect: "true"; and the redirect/proxy scenarios wire these
+#     helpers. --list extended = core + redirect proxy.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation; the sourced library (cleanup/setup_kind) reads
@@ -1992,13 +2000,14 @@ check "delete-gc scenario wires delete, real GC, blob assertions, and the CronJo
 # vs install path); kubectl `get deployment` image (FAKE_DEPLOY_IMAGE, for
 # upgrade_chart's tag derivation), `get node` InternalIP (FAKE_NODE_IP),
 # `port-forward svc/drycc-storage` (a background process recording storage-pf.pid),
-# and the daemonset rollout/Ready wait; podman `run` (prints FAKE_IMAGE_DIGEST,
-# the containerized redirected pull); and a URL-aware curl readiness probe so the
+# and the daemonset rollout/Ready wait; a curl whose `-w` body fetch writes
+# FAKE_CURL_BODY to the -o output file (the byte-level redirect verification
+# hashes it with the real sha256sum); and a URL-aware curl readiness probe so the
 # registry (15000) and storage (9000) forwards each wait on their own live PID.
 make_extended_sandbox() {
   local dir=$1
   make_gc_sandbox "$dir"
-  ln -sf "$(command -v cp)" "$dir/cp"
+  ln -sf "$(command -v sha256sum)" "$dir/sha256sum"
   cat > "$dir/helm" << EOF
 #!/usr/bin/env bash
 printf 'helm %s\n' "\$*" >> "$dir/helm.log"
@@ -2066,10 +2075,6 @@ if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
   [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
   exit 0
 fi
-if [ "\$1" = "run" ]; then
-  printf '%s\n' "\${FAKE_IMAGE_DIGEST:-}"
-  exit "\${FAKE_PULL_STATUS:-0}"
-fi
 if [ "\$1" = "exec" ] && [ "\$3" = "crictl" ]; then
   printf 'IMAGE TAG IMAGE ID SIZE\n'
   [ -n "\${FAKE_CRICTL_IMAGES:-}" ] && printf '%s\n' "\$FAKE_CRICTL_IMAGES"
@@ -2100,7 +2105,17 @@ for a in "\$@"; do
 done
 printf 'curl %s\n' "\${logged[*]}" >> "$dir/curl.log"
 case " \$* " in
-  *" -w "*) printf '%s' "\${FAKE_CURL_STATUS_CODE:-200}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
+  *" -w "*)
+    # Model a body fetch: write the canned body to the -o output file (never
+    # /dev/null) so sha256-based blob verification sees real bytes.
+    prev=
+    for a in "\$@"; do
+      if [ "\$prev" = "-o" ] && [ "\$a" != "/dev/null" ]; then
+        printf '%s' "\${FAKE_CURL_BODY:-}" > "\$a"
+      fi
+      prev=\$a
+    done
+    printf '%s' "\${FAKE_CURL_STATUS_CODE:-200}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
   *" -D "*) printf '%s' "\${FAKE_CURL_HEADERS:-}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
   *" -o /dev/null "*)
     case " \$* " in
@@ -2249,48 +2264,214 @@ cleanup_stops_the_storage_port_forward() {
   ) > /dev/null 2>&1
 }
 
-pull_image_ref_redirected_pulls_via_host_network_container() {
-  local dir="$TEST_TMP/redirect-pull-ok"
-  make_extended_sandbox "$dir"
-  (
-    export PATH="$dir"
-    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-e2e
-    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
-    REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
-    pull_test_image_redirected
-  ) > /dev/null 2>&1 || return 1
-  # The pull runs in a host-network container with the hosts overlay bind mount.
-  grep -q '^podman run --rm --network host' "$dir/podman.log" || return 1
-  grep -q -- '-v '"$E2E_TMP"'/redirect-hosts:/etc/hosts:ro' "$dir/podman.log" || return 1
-  grep -q 'quay.io/podman/stable' "$dir/podman.log" || return 1
-  # Credentials are passed via the environment, never on the command line.
-  grep -q -- '-e REGISTRY_USERNAME -e REGISTRY_PASSWORD' "$dir/podman.log" || return 1
-  ! grep -q 'test-password' "$dir/podman.log" || return 1
-  # The hosts overlay maps drycc-storage to the host loopback.
-  grep -q '^127.0.0.1 drycc-storage$' "$E2E_TMP/redirect-hosts"
-}
+# ------------------------------------------- redirect byte verification (curl)
 
-pull_image_ref_redirected_fails_on_mismatch_or_pull_error() {
-  local dir="$TEST_TMP/redirect-pull-bad" out status
+# The redirect scenario verifies bytes, not a nested podman pull: the manifest
+# blob digests are parsed from the stored manifest, and every blob is fetched
+# twice (registry-forward chain with -L --resolve, and the manual 307 Location
+# re-fetched with --resolve), each body sha256-compared against the blob digest.
+
+manifest_blob_digests_parses_config_and_unique_layers() {
+  local dir="$TEST_TMP/manifest-blob-digests" out
   make_extended_sandbox "$dir"
   out=$(
     export PATH="$dir"
-    export FAKE_IMAGE_DIGEST=sha256:different-digest
+    export FAKE_CURL_BODY='{"config":{"digest":"sha256:cfg"},"layers":[{"digest":"sha256:l1"},{"digest":"sha256:l2"},{"digest":"sha256:l1"}]}'
     REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
-    REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
-    pull_test_image_redirected 2>&1
-  )
-  status=$?
-  [ "$status" -ne 0 ] || return 1
-  printf '%s' "$out" | grep -q 'sha256:different-digest' || return 1
-  ! printf '%s' "$out" | grep -q 'test-password' || return 1
+    registry_manifest_blob_digests e2e sha256:manifest
+  ) || return 1
+  # config first, then the unique layer digests in manifest order (dup gone).
+  [ "$out" = "sha256:cfg
+sha256:l1
+sha256:l2" ] || return 1
+  grep -q 'http://127.0.0.1:15000/v2/e2e/manifests/sha256:manifest' "$dir/curl.log" || return 1
+  grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
+  ! grep -q 'test-password' "$dir/curl.log"
+}
+
+manifest_blob_digests_fails_on_bad_json_empty_or_non_sha256() {
+  local dir="$TEST_TMP/manifest-blob-digests-bad"
+  make_extended_sandbox "$dir"
   (
     export PATH="$dir"
-    export FAKE_PULL_STATUS=1
-    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-e2e
+    export FAKE_CURL_BODY='not-json'
     REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
-    REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
-    pull_test_image_redirected
+    registry_manifest_blob_digests e2e sha256:m
+  ) > /dev/null 2>&1 && return 1
+  # No config and no layers: nothing to verify, must fail loudly.
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='{}'
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_manifest_blob_digests e2e sha256:m
+  ) > /dev/null 2>&1 && return 1
+  # A non-sha256 digest can never be sha256-verified.
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='{"config":{"digest":"md5:abc"},"layers":[]}'
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_manifest_blob_digests e2e sha256:m
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS=7
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_manifest_blob_digests e2e sha256:m
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+fetch_blob_verified_matches_body_sha256() {
+  local dir="$TEST_TMP/fetch-blob-ok" body digest out
+  make_extended_sandbox "$dir"
+  body='redirect-blob-bytes-e2e'
+  digest="sha256:$(printf '%s' "$body" | sha256sum | awk '{print $1}')"
+  out="$dir/blob-out"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY="$body"
+    export FAKE_CURL_STATUS_CODE=200
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    fetch_blob_verified "$digest" "$out" \
+      "http://127.0.0.1:15000/v2/e2e/blobs/$digest" \
+      -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD"
+  ) > /dev/null 2>&1 || return 1
+  [ "$(cat "$out")" = "$body" ] || return 1
+  grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
+  ! grep -q 'test-password' "$dir/curl.log"
+}
+
+fetch_blob_verified_fails_on_mismatch_status_or_curl_error() {
+  local dir="$TEST_TMP/fetch-blob-bad" body digest err
+  make_extended_sandbox "$dir"
+  body='redirect-blob-bytes-e2e'
+  digest="sha256:$(printf '%s' "$body" | sha256sum | awk '{print $1}')"
+  # A sha256 mismatch reports both digests, never the credential.
+  err=$(
+    export PATH="$dir"
+    export FAKE_CURL_BODY="$body"
+    export FAKE_CURL_STATUS_CODE=200
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    fetch_blob_verified sha256:wrong "$dir/blob-out" \
+      "http://127.0.0.1:15000/v2/e2e/blobs/sha256:wrong" \
+      -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" 2>&1
+  ) && return 1
+  printf '%s' "$err" | grep -q "$digest" || return 1
+  printf '%s' "$err" | grep -q 'sha256:wrong' || return 1
+  ! printf '%s' "$err" | grep -q 'test-password' || return 1
+  # A non-200 final status (e.g. an unfollowed 307) must fail.
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY="$body"
+    export FAKE_CURL_STATUS_CODE=307
+    fetch_blob_verified "$digest" "$dir/blob-out" "http://127.0.0.1:9000/x"
+  ) > /dev/null 2>&1 && return 1
+  # A curl transport error must fail.
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY="$body"
+    export FAKE_CURL_STATUS=7
+    fetch_blob_verified "$digest" "$dir/blob-out" "http://127.0.0.1:9000/x"
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+redirect_location_accepts_307_with_rustfs_location() {
+  local dir="$TEST_TMP/redirect-location-ok" out
+  make_extended_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_CURL_HEADERS
+    FAKE_CURL_HEADERS=$(printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: http://drycc-storage:9000/registry/docker/registry/v2/blobs/sha256/ab/abcdef/data?X-Amz-Signature=x\r\n\r\n')
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_redirect_location e2e sha256:abcdef
+  ) || return 1
+  [ "$out" = "http://drycc-storage:9000/registry/docker/registry/v2/blobs/sha256/ab/abcdef/data?X-Amz-Signature=x" ] || return 1
+  grep -q 'http://127.0.0.1:15000/v2/e2e/blobs/sha256:abcdef' "$dir/curl.log" || return 1
+  grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
+  ! grep -q 'test-password' "$dir/curl.log"
+}
+
+redirect_location_rejects_non_307_missing_or_foreign_location() {
+  local dir="$TEST_TMP/redirect-location-bad"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_HEADERS='HTTP/1.1 200 OK'
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_redirect_location e2e sha256:abcdef
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_HEADERS
+    FAKE_CURL_HEADERS=$(printf 'HTTP/1.1 307 Temporary Redirect\r\n\r\n')
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_redirect_location e2e sha256:abcdef
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_HEADERS
+    FAKE_CURL_HEADERS=$(printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: http://other-storage:9000/data\r\n\r\n')
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_redirect_location e2e sha256:abcdef
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS=7
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_redirect_location e2e sha256:abcdef
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+verify_redirected_blob_checks_chain_and_target_with_resolve() {
+  local dir="$TEST_TMP/verify-redirect-blob" body digest
+  make_extended_sandbox "$dir"
+  body='redirect-blob-bytes-e2e'
+  digest="sha256:$(printf '%s' "$body" | sha256sum | awk '{print $1}')"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY="$body"
+    export FAKE_CURL_STATUS_CODE=200
+    export FAKE_CURL_HEADERS
+    FAKE_CURL_HEADERS=$(printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: http://drycc-storage:9000/registry/docker/registry/v2/blobs/sha256/ab/abcdef/data?X-Amz-Signature=x\r\n\r\n')
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    verify_redirected_blob e2e "$digest"
+  ) > /dev/null 2>&1 || return 1
+  # The chain fetch starts at the registry forward, follows the redirect with
+  # --resolve, and carries the (redacted) credential.
+  grep -q -- "-L --resolve drycc-storage:9000:127.0.0.1 -u REDACTED http://127.0.0.1:15000/v2/e2e/blobs/$digest" "$dir/curl.log" || return 1
+  # The manual target fetch re-fetches the Location with --resolve and never
+  # sends the registry credential to the storage target.
+  grep -q -- '--resolve drycc-storage:9000:127.0.0.1 http://drycc-storage:9000/registry' "$dir/curl.log" || return 1
+  ! grep -q -- '-u REDACTED http://drycc-storage' "$dir/curl.log" || return 1
+  ! grep -q 'test-password' "$dir/curl.log" || return 1
+  # No nested podman client is involved anywhere.
+  ! grep -q 'podman run' "$dir/podman.log" 2> /dev/null || return 1
+}
+
+verify_redirected_blob_fails_on_bad_bytes_or_missing_redirect() {
+  local dir="$TEST_TMP/verify-redirect-blob-bad" digest
+  make_extended_sandbox "$dir"
+  digest="sha256:$(printf '%s' 'redirect-blob-bytes-e2e' | sha256sum | awk '{print $1}')"
+  # The served bytes do not hash to the blob digest: must fail.
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='tampered-bytes'
+    export FAKE_CURL_STATUS_CODE=200
+    export FAKE_CURL_HEADERS
+    FAKE_CURL_HEADERS=$(printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: http://drycc-storage:9000/data\r\n\r\n')
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    verify_redirected_blob e2e "$digest"
+  ) > /dev/null 2>&1 && return 1
+  # The blob GET does not redirect (200): the 307 assertion must fail.
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='redirect-blob-bytes-e2e'
+    export FAKE_CURL_STATUS_CODE=200
+    export FAKE_CURL_HEADERS='HTTP/1.1 200 OK'
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    verify_redirected_blob e2e "$digest"
   ) > /dev/null 2>&1 && return 1
   return 0
 }
@@ -2366,10 +2547,12 @@ proxy_write_status_prints_code_for_post_and_put() {
 }
 
 # Static scenario wiring: redirect upgrades to values-redirect.yaml, replaces the
-# pod, asserts the process env / 307 Location, pulls through the redirect, then
-# reverts to values.yaml and pulls again. proxy waits for the DaemonSet, forwards
-# it, and asserts the unauthenticated catalog, the 403 writes, and the 401.
-# The grep patterns match the scenario source literally ($variables intentional).
+# pod, asserts the process env, parses the manifest blob digests, byte-verifies
+# every blob through the redirect (curl --resolve), then reverts to values.yaml,
+# re-asserts the inline 200 blob GET, and pulls again. proxy waits for the
+# DaemonSet, forwards it, and asserts the unauthenticated catalog, the 403
+# writes, and the 401. The grep patterns match the scenario source literally
+# ($variables intentional).
 # shellcheck disable=SC2016
 redirect_scenario_wires_upgrade_env_redirect_and_revert() {
   local f="$SCRIPT_DIR/registry-e2e.sh"
@@ -2377,11 +2560,27 @@ redirect_scenario_wires_upgrade_env_redirect_and_revert() {
   grep -q 'upgrade_chart "$REPO_ROOT/_tests/values-redirect.yaml"' "$f" || return 1
   grep -q 'replace_registry_pod' "$f" || return 1
   grep -q 'registry_storage_redirect_disable' "$f" || return 1
-  grep -q 'registry_blob_headers "$E2E_TEST_REPO" "$config"' "$f" || return 1
+  grep -q 'registry_manifest_blob_digests "$E2E_TEST_REPO" "$REGISTRY_PUSHED_DIGEST"' "$f" || return 1
+  # The manifest bytes are verified inline (a manifest digest is not a
+  # repository-linked blob; the blobs endpoint would answer 404).
+  grep -q 'fetch_blob_verified "$REGISTRY_PUSHED_DIGEST"' "$f" || return 1
   grep -q 'port_forward_storage' "$f" || return 1
-  grep -q 'pull_test_image_redirected' "$f" || return 1
+  grep -q 'verify_redirected_blob "$E2E_TEST_REPO" "$digest"' "$f" || return 1
   grep -q 'upgrade_chart "$REPO_ROOT/_tests/values.yaml"' "$f" || return 1
-  grep -q 'drycc-storage:9000' "$f" || return 1
+  grep -q 'registry_blob_headers "$E2E_TEST_REPO" "$config"' "$f" || return 1
+  grep -q 'fetch_blob_verified "$config"' "$f" || return 1
+  grep -q 'pull_test_image' "$f" || return 1
+}
+
+# The nested-podman redirect client is gone for good: no client image, no
+# host-network pull container, no hosts overlay anywhere in the suite.
+redirect_suite_has_no_nested_podman_client() {
+  local lib="$SCRIPT_DIR/e2e_lib.sh" f="$SCRIPT_DIR/registry-e2e.sh"
+  ! grep -q 'quay.io/podman/stable' "$lib" "$f" || return 1
+  ! grep -q 'E2E_REDIRECT_PULL_IMAGE' "$lib" "$f" || return 1
+  ! grep -q 'registry_redirect_hosts_file' "$lib" "$f" || return 1
+  ! grep -q 'pull_image_ref_redirected' "$lib" "$f" || return 1
+  ! grep -q 'podman run' "$lib" "$f" || return 1
 }
 
 # shellcheck disable=SC2016
@@ -2410,10 +2609,22 @@ check "port_forward_storage forwards svc/drycc-storage 9000:9000 and records/sto
   port_forward_storage_forwards_service_and_records_pid
 check "cleanup stops the recorded storage port-forward" \
   cleanup_stops_the_storage_port_forward
-check "pull_test_image_redirected pulls via a host-network container with the hosts overlay" \
-  pull_image_ref_redirected_pulls_via_host_network_container
-check "pull_test_image_redirected fails on a digest mismatch or pull error" \
-  pull_image_ref_redirected_fails_on_mismatch_or_pull_error
+check "registry_manifest_blob_digests parses config + unique layer digests" \
+  manifest_blob_digests_parses_config_and_unique_layers
+check "registry_manifest_blob_digests fails on bad JSON, empty, non-sha256, curl error" \
+  manifest_blob_digests_fails_on_bad_json_empty_or_non_sha256
+check "fetch_blob_verified accepts a body whose sha256 matches the blob digest" \
+  fetch_blob_verified_matches_body_sha256
+check "fetch_blob_verified fails on sha256 mismatch, non-200, or curl error" \
+  fetch_blob_verified_fails_on_mismatch_status_or_curl_error
+check "registry_redirect_location accepts 307 and prints the RustFS Location" \
+  redirect_location_accepts_307_with_rustfs_location
+check "registry_redirect_location rejects non-307, missing/foreign Location, curl error" \
+  redirect_location_rejects_non_307_missing_or_foreign_location
+check "verify_redirected_blob fetches chain and target with --resolve and matches bytes" \
+  verify_redirected_blob_checks_chain_and_target_with_resolve
+check "verify_redirected_blob fails on bad bytes or a missing redirect" \
+  verify_redirected_blob_fails_on_bad_bytes_or_missing_redirect
 check "port_forward_proxy forwards daemonset/drycc-registry-proxy 15555:8080 and records/stops the PID" \
   port_forward_proxy_forwards_daemonset_and_records_pid
 check "cleanup stops the recorded proxy port-forward" \
@@ -2422,8 +2633,10 @@ check "proxy_catalog_has matches exact membership without client credentials" \
   proxy_catalog_has_matches_without_client_credentials
 check "proxy_write_status prints the HTTP code for POST and PUT" \
   proxy_write_status_prints_code_for_post_and_put
-check "redirect scenario wires upgrade, env/307 assertions, redirect pull, and revert" \
+check "redirect scenario wires upgrade, env assertion, byte verification, and revert" \
   redirect_scenario_wires_upgrade_env_redirect_and_revert
+check "redirect suite has no nested podman client, image, or hosts overlay" \
+  redirect_suite_has_no_nested_podman_client
 check "proxy scenario wires the DaemonSet, forward, catalog, denied writes, and 401" \
   proxy_scenario_wires_daemonset_forward_catalog_and_denied_writes
 

@@ -18,8 +18,9 @@ shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `verify_gc_cronjob`, `ensure_base_install`, `upgrade_chart`,
 `replace_registry_pod`, `registry_storage_redirect_disable`,
 `registry_blob_headers`, `port_forward_storage`,
-`stop_port_forward_storage`, `registry_redirect_hosts_file`,
-`pull_test_image_redirected`, `port_forward_proxy`,
+`stop_port_forward_storage`, `registry_manifest_blob_digests`,
+`fetch_blob_verified`, `registry_redirect_location`,
+`verify_redirected_blob`, `port_forward_proxy`,
 `stop_port_forward_proxy`, `proxy_catalog_has`, and
 `proxy_write_status`), mirroring the Passport/Gateway harness
 conventions.
@@ -198,28 +199,48 @@ re-establishes the forward. Assertions:
   process environment, **not** the container env a `kubectl exec … printenv`
   sees (the container is `init-stack` → `tini` → `start-registry`).
   `registry_storage_redirect_disable` reads it from `/proc/<pid>/environ`;
-- a blob GET through the forward (`registry_blob_headers`, the v1 config
-  blob by digest) answers **307** with a `Location` pointing at the RustFS
-  endpoint (`drycc-storage:9000`);
-- a real `podman pull` still succeeds with the **same manifest digest** by
-  following the redirect (`pull_test_image_redirected`). The host cannot
-  resolve the in-cluster `drycc-storage` DNS name the `Location` points at,
-  and editing `/etc/hosts` needs root (which a headless CI agent lacks), so
-  the pull runs in a container that **shares the host network** (reaching
-  both host port-forwards) with a bind-mounted `/etc/hosts` mapping
-  `drycc-storage → 127.0.0.1` (`registry_redirect_hosts_file`). The RustFS
-  fixture Service is forwarded to the host loopback (`port_forward_storage`,
-  `127.0.0.1:9000`). The inner podman uses the `vfs` driver (no privileged
-  mounts) from the `E2E_REDIRECT_PULL_IMAGE` client image
-  (default `quay.io/podman/stable:latest`, exists-or-pull); credentials are
-  passed via the environment, never on the command line. The presigned
-  `Location` keeps `Host: drycc-storage:9000`, which the loopback forward
-  preserves, so the RustFS signature still validates.
+- the stored v1 manifest is fetched through the forward (credentials,
+  OCI+Docker `Accept`) and its **config blob digest and unique layer blob
+  digests** are parsed with `python3` stdlib JSON
+  (`registry_manifest_blob_digests`; every digest must be `sha256`);
+- the **manifest body itself** is sha256-verified inline through the
+  manifests endpoint (`fetch_blob_verified` against the pushed digest):
+  manifests never redirect, and a manifest digest is **not** a
+  repository-linked blob — `GET /v2/e2e/blobs/<manifest-digest>` answers
+  **404 BLOB_UNKNOWN** (verified live against the distribution 3.1.2
+  server), so the manifest's own endpoint is the correct byte source;
+- **byte-level redirect verification with `curl --resolve`** — no nested
+  podman, no client image, no hosts manipulation. The RustFS fixture Service
+  is forwarded to the host loopback (`port_forward_storage`,
+  `127.0.0.1:9000`), and for the **config blob** and **every unique layer
+  blob**, `verify_redirected_blob` proves twice that the exact bytes are
+  served:
+  1. a fetch through the registry forward
+     (`GET /v2/e2e/blobs/<digest>`, credentials) with
+     `-L --resolve drycc-storage:9000:127.0.0.1` follows the live 307 to the
+     forwarded RustFS endpoint; the final response must be **200** and the
+     body's `sha256` (`sha256sum`) must equal the blob digest
+     (`fetch_blob_verified`);
+  2. the manual redirect path: `registry_redirect_location` asserts the
+     blob GET answers **307** with a `Location` pointing at the RustFS
+     endpoint (`drycc-storage:9000`), then the `Location` URL is re-fetched
+     with `curl --resolve drycc-storage:9000:127.0.0.1` (no registry
+     credential is sent to the storage target) — again **200** and the same
+     `sha256` match.
+
+  `--resolve` maps the in-cluster `drycc-storage` name to the host loopback
+  for curl only (no root, no `/etc/hosts` edit) while keeping
+  `Host: drycc-storage:9000`, so the presigned `Location`'s RustFS signature
+  still validates. This replaces the former host-network podman pull
+  container, which was environment-fragile on CI (nested podman/userns
+  keyring quota); a 200 alone never proved the bytes, the sha256 comparison
+  does.
 
 It then reverts with `upgrade_chart _tests/values.yaml`, replaces the pod
 again, and asserts `REGISTRY_STORAGE_REDIRECT_DISABLE=true`, the blob GET
-is **200** (no redirect), and the image still pulls (`pull_test_image`,
-ordinary host podman).
+is **200** (no redirect — the registry serves the bytes inline,
+sha256-verified with `fetch_blob_verified`), and the image still pulls
+(`pull_test_image`, ordinary host podman).
 
 `proxy`: prove the node registry-proxy DaemonSet. After ensuring the base
 install and pushing `e2e:v1`, it waits for `daemonset/drycc-registry-proxy`
@@ -379,12 +400,6 @@ Environment:
   `e2e-<git short sha>-<epoch>`, unique per run).
 - `CODENAME` — base image codename passed to `make podman-build`
   (default: `trixie`).
-- `E2E_REDIRECT_PULL_IMAGE` — client image for the `redirect` scenario's
-  containerized pull (default: `quay.io/podman/stable:latest`, pulled on the
-  host with the exists-or-pull convention). It runs with host networking and
-  a `drycc-storage → 127.0.0.1` hosts overlay so the inner podman can follow
-  the 307 to the forwarded RustFS endpoint; the inner podman uses the `vfs`
-  storage driver so it needs no privileged mounts.
 
 Each fresh run creates a unique `drycc-registry-e2e-<pid>-<epoch>` cluster.
 `cleanup` deletes only that cluster (never a blanket `kind delete
@@ -458,8 +473,15 @@ pin, readiness probe, emptyDir, no bucket pre-creation) and `values.yaml`
 (default on-cluster storage mode, fixed credentials), the extended helpers
 (`ensure_base_install` reuse/install paths, `upgrade_chart` tag handling,
 `registry_storage_redirect_disable` process-env read, `registry_blob_headers`,
-`port_forward_storage` + cleanup, the containerized `pull_test_image_redirected`
-with its hosts overlay and redacted env credentials, `port_forward_proxy` +
+`port_forward_storage` + cleanup, the curl byte-level redirect verification —
+`registry_manifest_blob_digests` parses config + unique layer digests from the
+stored manifest, `fetch_blob_verified` requires a final 200 whose body sha256
+equals the blob digest (the fake curl serves a known body to the `-o` file and
+the real `sha256sum` hashes it), `registry_redirect_location` accepts only a
+307 with a `drycc-storage:9000` Location, and `verify_redirected_blob` fetches
+both the `-L --resolve` chain and the manual `--resolve` Location target,
+failing on bad bytes or a missing redirect; a static check asserts no nested
+podman client, client image, or hosts overlay remains — `port_forward_proxy` +
 cleanup, `proxy_catalog_has`/`proxy_write_status`), a `values-redirect.yaml`-equals-
 `values.yaml`-except-`redirect` check, static wiring checks for the
 `redirect`/`proxy` scenarios, and the orchestrator `--list`/unknown-scenario
@@ -467,61 +489,60 @@ behavior (extended `--list` = core + `redirect proxy`).
 
 ### Verification evidence
 
-Full verification of the delivered suite — harness unit tests plus both live
-profiles on fresh disposable clusters:
+Full verification of the curl-based redirect redesign — harness unit tests
+plus the standalone redirect scenario and the full extended profile, each on
+a fresh disposable cluster:
 
 - **Date:** 2026-12-06
-- **Commit:** `c42e7ec` (branch `feat/registry-e2e`)
+- **Commit:** `PENDING` (branch `feat/registry-e2e`)
 - **Runner:** 16 CPUs, 63502136 kB RAM; rootless podman on cgroup v2
-- **Tools:** kind v0.32.0 (go1.26.3 linux/amd64), podman 5.8.1,
+- **Tools:** kind v0.33.0 (go1.26.7 linux/amd64), podman 5.8.1,
   kubectl client v1.36.1, helm v4.2.0+g0646808
-- **kind node:** `kindest/node:v1.36.1` (the kind v0.32.0 default; kubelet
-  v1.36.1; node container image digest
-  `sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5`)
+- **kind node:** `kindest/node:v1.37.0` (the kind v0.33.0 default; kubelet
+  v1.37.0; node container image digest
+  `sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5`)
 - **RustFS fixture:**
   `docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`
 - **Chart dependency:** `common` 1.1.6 from
   `oci://registry.drycc.cc/drycc/charts`
 - **Test images:** `docker.io/hashicorp/http-echo:0.2.3` (pushed as `e2e:v1`),
-  `docker.io/library/alpine:3.20` (pushed as `e2e:v2`); redirect client
-  `quay.io/podman/stable:latest`
+  `docker.io/library/alpine:3.20` (pushed as `e2e:v2`). The redirect scenario
+  needs **no client image**: the byte verification runs on host curl.
 
 Commands (from the repository root, with the recorded kind on `PATH`):
 
 ```bash
-bash _tests/test_e2e_lib.sh                              # 96 passed, 0 failed
-KIND_EXPERIMENTAL_PROVIDER=podman PROFILE=core _tests/registry-e2e.sh      # 5/5 PASS
-KIND_EXPERIMENTAL_PROVIDER=podman PROFILE=extended _tests/registry-e2e.sh  # 7/7 PASS
+bash _tests/test_e2e_lib.sh                                            # 103 passed, 0 failed
+PROFILE=extended E2E_ONLY=redirect _tests/registry-e2e.sh              # PASS redirect
+PROFILE=extended _tests/registry-e2e.sh                                # 7/7 PASS
 ```
 
 Scenario durations are wall-clock, derived from per-line timestamps added
 while capturing the run output (the harness log lines themselves carry no
 timestamps).
 
-Core run — cluster `drycc-registry-e2e-2659327-1796549328`, built image tag
-`e2e-c42e7ec-1796549358`; 2 m 35 s total including cluster creation (~29 s):
+Standalone redirect run — cluster `drycc-registry-e2e-2933162-1796557252`,
+built image tag `e2e-44c2822-1796557281`; 3 m 11 s total including cluster
+creation (~29 s) and the self-contained base install; the `redirect` scenario
+itself took 2 m 42 s. The manifest body was sha256-verified inline, and the
+config blob (`sha256:a6838e9a…`) and the layer blob (`sha256:7fbceed9…`) were
+each byte-verified through both the `-L --resolve` chain and the manual
+307 → `Location` → `--resolve` path; the revert lifecycle (env `true`, inline
+200 blob GET sha256-verified, pull-back digest match) passed.
+
+Extended run — cluster `drycc-registry-e2e-2950135-1796557585`, built image
+tag `e2e-44c2822-1796557614`; 4 m 15 s total including cluster creation
+(~29 s):
 
 | Scenario | Result | Duration |
 |---|---|---|
-| `install` | PASS | 74 s |
-| `auth` | PASS | 2 s |
-| `push-pull` | PASS | 3 s |
-| `persistence` | PASS | 40 s |
-| `delete-gc` | PASS | 6 s |
-
-Extended run — cluster `drycc-registry-e2e-2673918-1796549531`, built image
-tag `e2e-c42e7ec-1796549563`; 4 m 27 s total including cluster creation
-(~31 s):
-
-| Scenario | Result | Duration |
-|---|---|---|
-| `install` | PASS | 78 s |
+| `install` | PASS | 79 s |
 | `auth` | PASS | 3 s |
 | `push-pull` | PASS | 2 s |
-| `persistence` | PASS | 35 s |
-| `delete-gc` | PASS | 8 s |
-| `redirect` | PASS | 80 s |
-| `proxy` | PASS | 29 s |
+| `persistence` | PASS | 40 s |
+| `delete-gc` | PASS | 7 s |
+| `redirect` | PASS | 86 s |
+| `proxy` | PASS | 9 s |
 
 Each run created its own fresh cluster and cleanup deleted only that cluster;
 no reused or development (`-dev`) cluster was touched.

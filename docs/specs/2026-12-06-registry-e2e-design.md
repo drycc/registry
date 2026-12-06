@@ -184,12 +184,18 @@ the core list; both are self-contained on a fresh cluster
      replace the registry pod: the redirect value lives in `registry-secret`,
      so the pod template is unchanged and helm alone never rolls the pods.
    - Assert the server process sets `REGISTRY_STORAGE_REDIRECT_DISABLE=false`,
-     a blob `GET` returns a 307 redirect to the RustFS endpoint, and a real
-     `podman pull` still succeeds with the same digest by following the
-     redirect (containerized pull with a hosts overlay and a RustFS
-     port-forward).
+     then verify the redirect at byte level with `curl --resolve` (no nested
+     podman, no client image, no hosts manipulation): the manifest body is
+     sha256-verified inline through the manifests endpoint (a manifest digest
+     is not a repository-linked blob; the blobs endpoint answers 404 for it),
+     and for the config blob and every unique layer blob a fetch through the
+     registry forward following the 307 (`-L --resolve
+     drycc-storage:9000:127.0.0.1` via a RustFS port-forward) and a manual
+     re-fetch of the asserted 307 `Location` both serve bodies whose sha256
+     equals the blob digest.
    - Revert to `values.yaml`, replace the pod again, and assert the blob GET
-     is 200 (no redirect) and the pull works again.
+     is 200 (no redirect; the inline bytes are sha256-verified) and the pull
+     works again.
 7. `proxy`
    - Assert the `drycc-registry-proxy` DaemonSet has a Ready pod.
    - Through a host port-forward to the proxy pod

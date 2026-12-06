@@ -73,10 +73,14 @@ export PATH="$E2E_TMP/bin:$PATH"
 # `redirect` upgrades the chart to values-redirect.yaml, replaces the registry
 # pod (the redirect value lives in registry-secret, so the pod template is
 # unchanged and helm alone never rolls it), asserts the server process sets
-# REGISTRY_STORAGE_REDIRECT_DISABLE=false, that a blob GET answers 307 with a
-# RustFS Location, and that a real podman pull still succeeds with the same
-# digest by following the redirect; it then reverts to values.yaml and proves
-# the blob GET is 200 again and the image still pulls. `proxy` asserts the
+# REGISTRY_STORAGE_REDIRECT_DISABLE=false, and verifies the redirect at byte
+# level with curl --resolve (no nested podman/client image): the manifest body
+# is sha256-verified inline through the manifests endpoint, and for the config
+# blob and every unique layer blob, a fetch through the registry forward
+# following the 307 and a manual re-fetch of the RustFS Location both serve
+# bodies whose sha256 equals the blob digest. It then reverts to values.yaml
+# and proves the blob GET is 200 again (inline bytes sha256-verified) and the
+# image still pulls. `proxy` asserts the
 # drycc-registry-proxy DaemonSet has a Ready pod, that an unauthenticated
 # GET /v2/_catalog through the node hostPort (5555) lists the pushed repository
 # (nginx injects the Basic Authorization header), that POST/PUT through the
@@ -258,25 +262,32 @@ scenario_delete_gc() {
   verify_gc_cronjob
 }
 
-# scenario_redirect: prove the S3 storage redirect end-to-end. Self-contained:
-# ensure_base_install, then push e2e:v1. Upgrade to values-redirect.yaml and
-# replace the registry pod (the redirect value is stored in registry-secret, so
-# the Deployment pod template is unchanged and helm upgrade alone never rolls
-# the pods; the secretKeyRef env is resolved at pod start). Assert the server
-# process sets REGISTRY_STORAGE_REDIRECT_DISABLE=false, a blob GET answers 307
-# with a Location pointing at the RustFS endpoint, and a real podman pull still
-# succeeds with the same manifest digest by following the redirect (the pull
-# runs in a host-network container with a hosts overlay + a RustFS port-forward,
-# because the host cannot resolve the in-cluster drycc-storage name without
-# root). Then revert to values.yaml, replace the pod, and assert the blob GET is
-# 200 again and the image still pulls. Credentials are never printed.
+# scenario_redirect: prove the S3 storage redirect end-to-end at byte level.
+# Self-contained: ensure_base_install, then push e2e:v1. Upgrade to
+# values-redirect.yaml and replace the registry pod (the redirect value is
+# stored in registry-secret, so the Deployment pod template is unchanged and
+# helm upgrade alone never rolls the pods; the secretKeyRef env is resolved at
+# pod start). Assert the server process sets REGISTRY_STORAGE_REDIRECT_DISABLE
+# =false, then verify every byte of the image with curl: the manifest itself is
+# served inline by the manifests endpoint (a manifest digest is not a
+# repository-linked blob — the blobs endpoint would answer 404 — and manifests
+# never redirect), so its body must sha256-match the pushed digest; the config
+# blob and every unique layer blob go through verify_redirected_blob: a fetch
+# through the registry forward following the redirect (-L --resolve
+# drycc-storage:9000:127.0.0.1 via the RustFS port-forward) answers 200 with
+# bytes whose sha256 equals the blob digest, and the manual path asserts the
+# 307 + RustFS Location and re-fetches the Location with --resolve,
+# sha256-verifying the same bytes. No nested podman, no client image, no hosts
+# manipulation. Then revert to values.yaml, replace the pod, and assert the
+# blob GET is 200 again (the registry serves the bytes inline, sha256-verified)
+# and the image still pulls. Credentials are never printed.
 scenario_redirect() {
   ensure_base_install
   registry_credentials
   restart_port_forward
   push_test_image
 
-  local config headers status location
+  local config digests digest headers status
 
   upgrade_chart "$REPO_ROOT/_tests/values-redirect.yaml"
   replace_registry_pod
@@ -287,20 +298,31 @@ scenario_redirect() {
 
   config=$(registry_manifest_config_digest "$E2E_TEST_REPO" "$REGISTRY_PUSHED_DIGEST") \
     || fail "could not read the v1 manifest config digest"
+  digests=$(registry_manifest_blob_digests "$E2E_TEST_REPO" "$REGISTRY_PUSHED_DIGEST") \
+    || fail "could not parse the v1 manifest blob digests"
 
-  log "assert a blob GET through the forward returns 307 with a RustFS Location"
-  headers=$(registry_blob_headers "$E2E_TEST_REPO" "$config") \
-    || fail "redirected blob GET request failed"
-  status=$(printf '%s\n' "$headers" | awk 'NR == 1 { print $2 }')
-  [ "$status" = "307" ] \
-    || fail "redirected blob GET: expected HTTP 307, got ${status:-none}"
-  location=$(printf '%s\n' "$headers" | grep -i '^Location:' | head -n 1)
-  printf '%s' "$location" | grep -Fq 'drycc-storage:9000' \
-    || fail "redirect Location does not point at the RustFS endpoint: $location"
+  log "verify the manifest bytes are served inline (manifests never redirect)"
+  # A manifest digest is not a repository-linked blob: GET /v2/<repo>/blobs/
+  # <manifest-digest> answers 404 BLOB_UNKNOWN (verified live against the
+  # distribution 3.1.2 server). The manifest's own endpoint serves the exact
+  # pushed bytes inline even with the blob redirect enabled; sha256-verify them.
+  fetch_blob_verified "$REGISTRY_PUSHED_DIGEST" "$E2E_TMP/manifest-body" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$E2E_TEST_REPO/manifests/$REGISTRY_PUSHED_DIGEST" \
+    -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
+    -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    || fail "manifest body bytes do not match the pushed digest $REGISTRY_PUSHED_DIGEST"
 
-  log "assert podman pull still succeeds with the same digest (client follows the redirect)"
+  log "verify the redirect serves the exact bytes of the config and layer blobs"
   port_forward_storage
-  pull_test_image_redirected
+  # Intentional word splitting: $digests is a newline-separated digest list
+  # (sha256:<hex> tokens, no spaces or globs): the config blob plus every
+  # unique layer blob parsed from the manifest.
+  # shellcheck disable=SC2086
+  for digest in $digests; do
+    verify_redirected_blob "$E2E_TEST_REPO" "$digest" \
+      || fail "redirect byte verification failed for blob $digest"
+    log "redirect bytes verified for blob $digest"
+  done
   stop_port_forward_storage
 
   upgrade_chart "$REPO_ROOT/_tests/values.yaml"
@@ -316,6 +338,10 @@ scenario_redirect() {
   status=$(printf '%s\n' "$headers" | awk 'NR == 1 { print $2 }')
   [ "$status" = "200" ] \
     || fail "reverted blob GET: expected HTTP 200, got ${status:-none}"
+  fetch_blob_verified "$config" "$E2E_TMP/blob-reverted-config" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$E2E_TEST_REPO/blobs/$config" \
+    -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    || fail "reverted inline blob bytes do not match the config digest $config"
   pull_test_image
 }
 
