@@ -1,0 +1,19 @@
+# Redirect variant of values.yaml for the extended `redirect` scenario.
+# Identical to values.yaml except redirect: "true" (the chart stores it in
+# registry-secret/redirect; main.go then sets REGISTRY_STORAGE_REDIRECT_DISABLE
+# =false so the S3 driver returns 307 redirects to the RustFS endpoint).
+#
+# Live E2E values for charts/registry. The chart installs in its DEFAULT
+# on-cluster storage mode (storage.enabled: true): the helper wires
+# DRYCC_STORAGE_ENDPOINT=http://drycc-storage:9000, bucket "registry", and
+# credentials from Secret/storage-creds — exactly the production path (the
+# Workflow umbrella sets no registry storage overrides). The RustFS fixture
+# in _tests/rustfs.yaml provides that Service and Secret; no storage
+# overrides belong here.
+#
+# imageTag is injected at install time by the orchestrator
+# (--set imageTag=$VERSION); it is deliberately not hardcoded here.
+username: e2e-registry
+password: e2e-registry-password-0123456789
+redirect: "true"
+replicas: 1

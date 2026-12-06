@@ -190,9 +190,71 @@ install_chart() {
     --set imagePullPolicy=IfNotPresent
 }
 
+# ensure_base_install: make the default chart install exist before an extended
+# scenario runs, so `E2E_ONLY=redirect`/`E2E_ONLY=proxy` are self-contained on a
+# fresh cluster (the established convention: a standalone scenario ensures its
+# own prerequisites). When the registry release is already installed (a reused
+# cluster, or an earlier scenario in the same run) it is reused as-is; otherwise
+# the full install path runs (build/preload, storage fixture, chart, rollout).
+ensure_base_install() {
+  if helm status registry -n "$REGISTRY_NAMESPACE" > /dev/null 2>&1; then
+    log "base registry release already installed in $REGISTRY_NAMESPACE; reusing it"
+    wait_registry_ready
+    return 0
+  fi
+  log "no base registry release in $REGISTRY_NAMESPACE; running the self-contained install"
+  build_and_load
+  install_storage_fixture
+  install_chart
+  wait_registry_ready
+}
+
+# upgrade_chart <values-file>: helm upgrade the existing registry release with
+# <values-file>, keeping the installed imageTag and the preloaded IfNotPresent
+# policy. The tag comes from VERSION when this process built the image; on a
+# reused cluster (VERSION unset) it is derived from the live Deployment image so
+# the upgrade never resets the tag to the chart default. The release must already
+# exist (ensure_base_install guarantees it); this is `helm upgrade`, not
+# `--install`. The common dependency is (re)built first, matching install_chart.
+upgrade_chart() {
+  local values=$1 tag image
+  tag=${VERSION:-}
+  if [ -z "$tag" ]; then
+    image=$(kubectl -n "$REGISTRY_NAMESPACE" get deployment drycc-registry \
+      -o jsonpath='{.spec.template.spec.containers[0].image}') \
+      || fail "could not read the installed registry image to derive imageTag"
+    tag=${image##*:}
+  fi
+  [ -n "$tag" ] || fail "could not determine an imageTag for the chart upgrade"
+  log "helm dependency build charts/registry (common from oci://registry.drycc.cc)"
+  helm dependency build "$REPO_ROOT/charts/registry"
+  log "helm upgrade registry with $(basename "$values") (imageTag=$tag)"
+  helm upgrade registry "$REPO_ROOT/charts/registry" \
+    -n "$REGISTRY_NAMESPACE" \
+    -f "$values" \
+    --set imageTag="$tag" \
+    --set imagePullPolicy=IfNotPresent
+}
+
 # wait_registry_ready: bounded wait for the registry Deployment rollout.
 wait_registry_ready() {
   kubectl -n "$REGISTRY_NAMESPACE" rollout status deployment/drycc-registry --timeout=300s
+}
+
+# replace_registry_pod: delete the registry pod and wait for the replacement to
+# become Ready, then re-establish the host forward. A values change that only
+# touches registry-secret (e.g. redirect) does not alter the Deployment pod
+# template, so helm upgrade alone never rolls the pods; the secretKeyRef env is
+# resolved at pod start, so the pod must be replaced to pick up the new value.
+# Mirrors the persistence scenario's pod-replacement + bounded Ready re-wait.
+replace_registry_pod() {
+  kubectl -n "$REGISTRY_NAMESPACE" delete pod -l app=drycc-registry \
+    || fail "could not delete the registry pod"
+  wait_registry_ready
+  wait_for 120 kubectl -n "$REGISTRY_NAMESPACE" wait --for=condition=Ready \
+    pod -l app=drycc-registry --timeout=10s \
+    || fail "replacement registry pod did not become Ready"
+  restart_port_forward
 }
 
 # registry_pod_exec <command...>: run a command in the registry pod.
@@ -272,6 +334,38 @@ stop_port_forward() {
 restart_port_forward() {
   stop_port_forward
   port_forward_registry
+}
+
+# Host endpoint for the RustFS storage fixture. With the storage redirect
+# enabled, a blob GET answers 307 with a Location pointing at the in-cluster
+# S3 endpoint (http://drycc-storage:9000). To let a host-side client follow that
+# redirect, the fixture Service is forwarded to the host loopback and the
+# `drycc-storage` name is mapped to 127.0.0.1 for the pulling client (see
+# pull_image_ref_redirected). The drycc-storage Service declares port 9000, so
+# a service forward resolves (unlike the headless registry Service).
+STORAGE_LOCAL_PORT=9000
+STORAGE_PORT_FORWARD_PID=
+
+# port_forward_storage: forward the RustFS fixture Service to the host loopback
+# in the background and wait until it answers with any HTTP status. Records the
+# PID so cleanup and stop_port_forward_storage can stop it.
+port_forward_storage() {
+  log "port-forward RustFS 127.0.0.1:$STORAGE_LOCAL_PORT -> drycc-storage:9000"
+  kubectl -n "$REGISTRY_NAMESPACE" port-forward svc/drycc-storage \
+    "$STORAGE_LOCAL_PORT:9000" > "$E2E_TMP/port-forward-storage.log" 2>&1 &
+  STORAGE_PORT_FORWARD_PID=$!
+  if ! wait_for 60 curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$STORAGE_LOCAL_PORT/"; then
+    fail "RustFS did not become reachable at 127.0.0.1:$STORAGE_LOCAL_PORT (port-forward log: $E2E_TMP/port-forward-storage.log)"
+  fi
+}
+
+# stop_port_forward_storage: kill and reap the recorded storage forward, if any.
+stop_port_forward_storage() {
+  if [ -n "${STORAGE_PORT_FORWARD_PID:-}" ]; then
+    kill "$STORAGE_PORT_FORWARD_PID" 2> /dev/null || true
+    wait "$STORAGE_PORT_FORWARD_PID" 2> /dev/null || true
+    STORAGE_PORT_FORWARD_PID=
+  fi
 }
 
 # assert_v2_status <expected> [curl-args...]: GET /v2/ through the local
@@ -398,6 +492,164 @@ pull_test_image() {
 # unchanged).
 pull_test_image_v2() {
   pull_image_ref "$E2E_TEST_TAG_V2" "${REGISTRY_PUSHED_DIGEST_V2:-}"
+}
+
+# ------------------------------------------------------- redirect helpers
+
+# registry_storage_redirect_disable: print the REGISTRY_STORAGE_REDIRECT_DISABLE
+# value from the registry server process environment. main.go sets it at runtime
+# via os.Setenv (translating DRYCC_REGISTRY_REDIRECT), so it lives in the
+# start-registry/registry process environment, NOT the container env that a
+# `kubectl exec ... printenv` sees (the container is `init-stack` -> tini ->
+# start-registry). Read it from /proc/<pid>/environ of the process that carries
+# it; exit non-zero when no process has it set. The $f/$v in the single-quoted
+# script expand in the pod, not on the host (SC2016).
+# shellcheck disable=SC2016
+registry_storage_redirect_disable() {
+  registry_pod_exec sh -c '
+    for f in /proc/[0-9]*/environ; do
+      v=$(tr "\0" "\n" < "$f" 2>/dev/null | sed -n "s/^REGISTRY_STORAGE_REDIRECT_DISABLE=//p")
+      if [ -n "$v" ]; then printf "%s" "$v"; exit 0; fi
+    done
+    exit 1
+  '
+}
+
+# registry_blob_headers <repo> <digest>: GET a blob by digest through the forward
+# with the registry-secret credentials and print the response headers (no body).
+# With the storage redirect enabled this is a 307 whose Location points at the
+# RustFS endpoint; with it disabled the blob is served inline (200). The -u
+# credential is never printed. Returns curl's exit status on a request error.
+registry_blob_headers() {
+  local repo=$1 digest=$2
+  curl -sS -D - -o /dev/null --max-time 10 \
+    -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/blobs/$digest"
+}
+
+# Client image for the redirected pull. The host podman cannot resolve the
+# in-cluster `drycc-storage` DNS name the 307 Location points at (and editing
+# /etc/hosts needs root, which a headless CI agent lacks), so the pull runs in a
+# container that shares the host network (reaching both host port-forwards) with
+# a bind-mounted /etc/hosts mapping drycc-storage -> 127.0.0.1. The inner podman
+# uses the vfs driver so it needs no privileged mounts. Overridable for dev.
+E2E_REDIRECT_PULL_IMAGE=${E2E_REDIRECT_PULL_IMAGE:-quay.io/podman/stable:latest}
+
+# registry_redirect_hosts_file: build a hosts overlay (a copy of /etc/hosts plus
+# `127.0.0.1 drycc-storage`) and print its path. Bind-mounted over /etc/hosts in
+# the pull container so the redirect target resolves to the host loopback where
+# port_forward_storage listens.
+registry_redirect_hosts_file() {
+  local f="$E2E_TMP/redirect-hosts"
+  cp /etc/hosts "$f" || return 1
+  printf '127.0.0.1 drycc-storage\n' >> "$f"
+  printf '%s' "$f"
+}
+
+# pull_image_ref_redirected <tag> <expected-digest>: pull the forward reference
+# back while the storage redirect is enabled, proving a real client follows the
+# 307 to RustFS and the manifest digest is unchanged. Requires port_forward_storage
+# active (127.0.0.1:9000). The pull runs in a host-network container with the
+# hosts overlay; credentials are passed via the environment (never on the command
+# line, never printed). The inner podman pull+inspect share one ephemeral vfs
+# store, so the inspected digest is the pulled manifest's.
+pull_image_ref_redirected() {
+  local tag=$1 expected=$2 pulled hosts ref
+  ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$tag"
+  [ -n "$expected" ] \
+    || fail "no pushed digest recorded for $ref; the push must run first"
+  hosts=$(registry_redirect_hosts_file) \
+    || fail "could not build the redirect hosts overlay"
+  podman image exists "$E2E_REDIRECT_PULL_IMAGE" || podman pull "$E2E_REDIRECT_PULL_IMAGE" \
+    || fail "could not pull the redirect pull-client image $E2E_REDIRECT_PULL_IMAGE"
+  log "pull $ref through the storage redirect (containerized podman, host network)"
+  pulled=$(
+    export REGISTRY_USERNAME REGISTRY_PASSWORD E2E_PULL_REF="$ref"
+    podman run --rm --network host \
+      -v "$hosts:/etc/hosts:ro" \
+      -e REGISTRY_USERNAME -e REGISTRY_PASSWORD -e E2E_PULL_REF \
+      "$E2E_REDIRECT_PULL_IMAGE" \
+      bash -c 'podman --storage-driver vfs pull --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" --tls-verify=false "$E2E_PULL_REF" >&2 && podman --storage-driver vfs inspect --format "{{.Digest}}" "$E2E_PULL_REF"' \
+      2> "$E2E_TMP/redirect-pull.log"
+  ) || fail "containerized podman pull of $ref failed (log: $E2E_TMP/redirect-pull.log)"
+  if [ "$pulled" != "$expected" ]; then
+    fail "redirected pull digest $pulled does not match pushed digest $expected"
+  fi
+  log "redirected pull manifest digest matches the pushed digest"
+}
+
+# pull_test_image_redirected: pull e2e:v1 back through the storage redirect and
+# compare against REGISTRY_PUSHED_DIGEST.
+pull_test_image_redirected() {
+  pull_image_ref_redirected "$E2E_TEST_TAG" "${REGISTRY_PUSHED_DIGEST:-}"
+}
+
+# ---------------------------------------------------------- proxy helpers
+
+# Host endpoint for the registry-proxy DaemonSet. The chart exposes the proxy
+# nginx (containerPort 8080) via hostPort 5555 on the node. In principle the
+# host could reach http://<nodeIP>:5555 directly, but under rootless podman the
+# host->node hostPort DNAT return path does not deliver the response (verified:
+# node-local 127.0.0.1:5555 and node->podIP:8080 both answer 200, while the host
+# curl to nodeIP:5555 gets "Empty reply from server"). A port-forward to the
+# DaemonSet pod is the portable, root-free path that exercises the identical
+# nginx behavior, so the proxy is reached through the host loopback like the
+# registry API. The proxy nginx injects the registry-secret Basic Authorization
+# header, so reads need no client credentials, while writes are denied
+# (limit_except GET HEAD OPTIONS { deny all; }).
+REGISTRY_PROXY_LOCAL_PORT=15555
+REGISTRY_PROXY_PORT_FORWARD_PID=
+REGISTRY_PROXY_BASE=
+
+# port_forward_proxy: forward the proxy DaemonSet pod (8080) to the host
+# loopback in the background, set REGISTRY_PROXY_BASE, and wait until /v2/
+# answers with any HTTP status. Records the PID so cleanup and
+# stop_port_forward_proxy can stop it.
+port_forward_proxy() {
+  log "port-forward registry-proxy 127.0.0.1:$REGISTRY_PROXY_LOCAL_PORT -> 8080"
+  kubectl -n "$REGISTRY_NAMESPACE" port-forward daemonset/drycc-registry-proxy \
+    "$REGISTRY_PROXY_LOCAL_PORT:8080" > "$E2E_TMP/port-forward-proxy.log" 2>&1 &
+  REGISTRY_PROXY_PORT_FORWARD_PID=$!
+  REGISTRY_PROXY_BASE="http://127.0.0.1:$REGISTRY_PROXY_LOCAL_PORT"
+  if ! wait_for 60 curl -s -o /dev/null --max-time 5 "$REGISTRY_PROXY_BASE/v2/"; then
+    fail "registry-proxy did not become reachable at $REGISTRY_PROXY_BASE (port-forward log: $E2E_TMP/port-forward-proxy.log)"
+  fi
+}
+
+# stop_port_forward_proxy: kill and reap the recorded proxy forward, if any.
+stop_port_forward_proxy() {
+  if [ -n "${REGISTRY_PROXY_PORT_FORWARD_PID:-}" ]; then
+    kill "$REGISTRY_PROXY_PORT_FORWARD_PID" 2> /dev/null || true
+    wait "$REGISTRY_PROXY_PORT_FORWARD_PID" 2> /dev/null || true
+    REGISTRY_PROXY_PORT_FORWARD_PID=
+  fi
+}
+
+# proxy_catalog_has <repo>: unauthenticated GET /v2/_catalog through the node
+# proxy must answer 200 and list the repository (exact JSON membership). The
+# proxy injects the Authorization header, so no client credential is sent. The
+# body (no credentials) is printed on a mismatch for diagnostics.
+proxy_catalog_has() {
+  local repo=$1 body
+  body=$(curl -sS --max-time 10 "$REGISTRY_PROXY_BASE/v2/_catalog") || return 1
+  if ! printf '%s' "$body" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+sys.exit(0 if sys.argv[1] in (data.get("repositories") or []) else 1)
+' "$repo"; then
+    printf 'proxy catalog does not list %s; body: %s\n' "$repo" "$body" >&2
+    return 1
+  fi
+}
+
+# proxy_write_status <method>: send <method> (POST/PUT) to the blob-upload
+# endpoint through the node proxy and print only the HTTP status code. nginx
+# `limit_except GET HEAD OPTIONS { deny all; }` answers 403 for any write, so
+# the request never reaches the registry. Returns curl's exit status on error.
+proxy_write_status() {
+  local method=$1
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    -X "$method" "$REGISTRY_PROXY_BASE/v2/$E2E_TEST_REPO/blobs/uploads/"
 }
 
 # registry_catalog_has <repository>: authenticated GET /v2/_catalog through
@@ -712,6 +964,8 @@ dump_diagnostics() {
 cleanup() {
   set +e
   stop_port_forward
+  stop_port_forward_storage
+  stop_port_forward_proxy
   if [ "${E2E_KEEP:-0}" != "1" ] && [ "${E2E_REUSE:-0}" != "1" ] && [ -n "${CLUSTER:-}" ]; then
     # Delete only the cluster this run created; never `kind delete clusters`.
     kind delete cluster --name "$CLUSTER" --kubeconfig "${KUBECONFIG:-}" 2> /dev/null

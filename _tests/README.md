@@ -14,12 +14,19 @@ shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `registry_path_listing`, `push_test_image_v2`, `pull_test_image_v2`,
 `registry_blob_path`, `registry_path_absent`,
 `registry_manifest_config_digest`, `registry_manifest_status`,
-`registry_delete_manifest`, `registry_tag_absent`, `run_real_gc`, and
-`verify_gc_cronjob`), mirroring the Passport/Gateway harness
+`registry_delete_manifest`, `registry_tag_absent`, `run_real_gc`,
+`verify_gc_cronjob`, `ensure_base_install`, `upgrade_chart`,
+`replace_registry_pod`, `registry_storage_redirect_disable`,
+`registry_blob_headers`, `port_forward_storage`,
+`stop_port_forward_storage`, `registry_redirect_hosts_file`,
+`pull_test_image_redirected`, `port_forward_proxy`,
+`stop_port_forward_proxy`, `proxy_catalog_has`, and
+`proxy_write_status`), mirroring the Passport/Gateway harness
 conventions.
 
 The core scenario registry holds `install`, `auth`, `push-pull`,
-`persistence`, and `delete-gc`.
+`persistence`, and `delete-gc`. The extended profile adds `redirect` and
+`proxy` (after the core list).
 
 `install`: build and preload the images,
 install the RustFS storage fixture and the registry chart in its default
@@ -163,6 +170,80 @@ profile and depend on the chart being installed; `E2E_ONLY=push-pull` /
 already-installed (reused) cluster. `delete-gc` pushes both images itself,
 so it is self-contained on a reused cluster.
 
+### Extended scenarios (`PROFILE=extended`)
+
+The extended profile appends `redirect` and `proxy` after the core list.
+Both are **self-contained on a fresh cluster**: each calls
+`ensure_base_install`, which reuses the registry release when it already
+exists (a reused cluster or an earlier scenario in the same run) and
+otherwise runs the full install path (`build_and_load`,
+`install_storage_fixture`, `install_chart`, `wait_registry_ready`). So
+`E2E_ONLY=redirect` / `E2E_ONLY=proxy` work without a pre-installed cluster.
+
+`redirect`: prove the S3 storage redirect end-to-end. After ensuring the
+base install and pushing `e2e:v1`, it upgrades the chart with
+`_tests/values-redirect.yaml` (identical to `values.yaml` except
+`redirect: "true"`) via `upgrade_chart` (which keeps the installed
+`imageTag` — from `VERSION`, or derived from the live Deployment image on a
+reused cluster — and the preloaded `IfNotPresent` policy). The redirect
+value is stored in `registry-secret/redirect`, so the Deployment pod
+template is unchanged and `helm upgrade` alone never rolls the pods;
+`replace_registry_pod` deletes the registry pod and waits for the
+replacement (the `secretKeyRef` env is resolved at pod start), then
+re-establishes the forward. Assertions:
+
+- the registry **server process** sets `REGISTRY_STORAGE_REDIRECT_DISABLE=false`.
+  `main.go` sets this at runtime via `os.Setenv` (translating
+  `DRYCC_REGISTRY_REDIRECT`), so it lives in the `start-registry`/`registry`
+  process environment, **not** the container env a `kubectl exec … printenv`
+  sees (the container is `init-stack` → `tini` → `start-registry`).
+  `registry_storage_redirect_disable` reads it from `/proc/<pid>/environ`;
+- a blob GET through the forward (`registry_blob_headers`, the v1 config
+  blob by digest) answers **307** with a `Location` pointing at the RustFS
+  endpoint (`drycc-storage:9000`);
+- a real `podman pull` still succeeds with the **same manifest digest** by
+  following the redirect (`pull_test_image_redirected`). The host cannot
+  resolve the in-cluster `drycc-storage` DNS name the `Location` points at,
+  and editing `/etc/hosts` needs root (which a headless CI agent lacks), so
+  the pull runs in a container that **shares the host network** (reaching
+  both host port-forwards) with a bind-mounted `/etc/hosts` mapping
+  `drycc-storage → 127.0.0.1` (`registry_redirect_hosts_file`). The RustFS
+  fixture Service is forwarded to the host loopback (`port_forward_storage`,
+  `127.0.0.1:9000`). The inner podman uses the `vfs` driver (no privileged
+  mounts) from the `E2E_REDIRECT_PULL_IMAGE` client image
+  (default `quay.io/podman/stable:latest`, exists-or-pull); credentials are
+  passed via the environment, never on the command line. The presigned
+  `Location` keeps `Host: drycc-storage:9000`, which the loopback forward
+  preserves, so the RustFS signature still validates.
+
+It then reverts with `upgrade_chart _tests/values.yaml`, replaces the pod
+again, and asserts `REGISTRY_STORAGE_REDIRECT_DISABLE=true`, the blob GET
+is **200** (no redirect), and the image still pulls (`pull_test_image`,
+ordinary host podman).
+
+`proxy`: prove the node registry-proxy DaemonSet. After ensuring the base
+install and pushing `e2e:v1`, it waits for `daemonset/drycc-registry-proxy`
+to roll out and a pod to become Ready, then reaches the proxy nginx through a
+host port-forward (`port_forward_proxy`, `127.0.0.1:15555 -> 8080`,
+`REGISTRY_PROXY_BASE=http://127.0.0.1:15555`). The chart exposes the proxy via
+hostPort `5555` on the node, and in principle the host could reach
+`http://<nodeIP>:5555` directly; under rootless podman, however, the
+host→node hostPort DNAT return path does not deliver the response (verified:
+node-local `127.0.0.1:5555` and node→`podIP:8080` both answer 200, while the
+host curl to `nodeIP:5555` gets `Empty reply from server`). The port-forward to
+the DaemonSet pod is the portable, root-free path that exercises the identical
+nginx behavior. Through the proxy:
+
+- an **unauthenticated** `GET /v2/_catalog` lists `e2e`
+  (`proxy_catalog_has`, exact JSON membership) — the proxy nginx injects the
+  registry-secret `Authorization: Basic …` header, so no client credential
+  is sent;
+- `POST` and `PUT` to `/v2/e2e/blobs/uploads/` are **denied (403)**
+  (`proxy_write_status`) — nginx `limit_except GET HEAD OPTIONS { deny all; }`
+  rejects writes before they reach the registry;
+- the registry's **own** endpoint (the `15000` forward) still requires auth:
+  unauthenticated `GET /v2/` answers **401** (`assert_v2_status 401`).
+
 ### Build, preload, and chart install
 
 `build_and_load` runs `make podman-build` with a unique per-run
@@ -272,6 +353,8 @@ _tests/registry-e2e.sh --only auth         # needs an installed (reused) cluster
 _tests/registry-e2e.sh --only push-pull    # needs an installed (reused) cluster
 _tests/registry-e2e.sh --only persistence # needs an installed (reused) cluster
 _tests/registry-e2e.sh --only delete-gc   # needs an installed (reused) cluster
+PROFILE=extended _tests/registry-e2e.sh --only redirect  # self-contained (fresh ok)
+PROFILE=extended _tests/registry-e2e.sh --only proxy     # self-contained (fresh ok)
 ```
 
 Environment:
@@ -296,6 +379,12 @@ Environment:
   `e2e-<git short sha>-<epoch>`, unique per run).
 - `CODENAME` — base image codename passed to `make podman-build`
   (default: `trixie`).
+- `E2E_REDIRECT_PULL_IMAGE` — client image for the `redirect` scenario's
+  containerized pull (default: `quay.io/podman/stable:latest`, pulled on the
+  host with the exists-or-pull convention). It runs with host networking and
+  a `drycc-storage → 127.0.0.1` hosts overlay so the inner podman can follow
+  the 307 to the forwarded RustFS endpoint; the inner podman uses the `vfs`
+  storage driver so it needs no privileged mounts.
 
 Each fresh run creates a unique `drycc-registry-e2e-<pid>-<epoch>` cluster.
 `cleanup` deletes only that cluster (never a blanket `kind delete
@@ -366,5 +455,12 @@ v1 delete, the real GC, the blob assertions, the v2 pull-back, and the
 CronJob check),
 static checks on `rustfs.yaml` (Service/Secret wiring, image
 pin, readiness probe, emptyDir, no bucket pre-creation) and `values.yaml`
-(default on-cluster storage mode, fixed credentials), and the
-orchestrator `--list`/unknown-scenario behavior.
+(default on-cluster storage mode, fixed credentials), the extended helpers
+(`ensure_base_install` reuse/install paths, `upgrade_chart` tag handling,
+`registry_storage_redirect_disable` process-env read, `registry_blob_headers`,
+`port_forward_storage` + cleanup, the containerized `pull_test_image_redirected`
+with its hosts overlay and redacted env credentials, `port_forward_proxy` +
+cleanup, `proxy_catalog_has`/`proxy_write_status`), a `values-redirect.yaml`-equals-
+`values.yaml`-except-`redirect` check, static wiring checks for the
+`redirect`/`proxy` scenarios, and the orchestrator `--list`/unknown-scenario
+behavior (extended `--list` = core + `redirect proxy`).

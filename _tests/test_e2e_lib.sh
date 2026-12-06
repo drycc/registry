@@ -85,6 +85,21 @@
 #     delete-gc scenario wires the two pushes, the v1 delete, the real GC,
 #     the v1-blob-gone/v2-blob-present assertions, the v2 pull-back, and the
 #     CronJob check.
+#   - the extended helpers: ensure_base_install reuses an existing release and
+#     otherwise runs the full install; upgrade_chart upgrades (never --install)
+#     with VERSION or a tag derived from the live Deployment; replace_registry_pod
+#     forces the secret-driven pod replacement; registry_storage_redirect_disable
+#     reads the server process env (not the container printenv);
+#     registry_blob_headers captures the 307/200 blob response; port_forward_storage
+#     forwards svc/drycc-storage 9000:9000 (stopped by cleanup);
+#     pull_test_image_redirected pulls via a host-network container with a
+#     drycc-storage hosts overlay and redacted env credentials, failing on a
+#     digest mismatch/pull error; port_forward_proxy forwards the proxy DaemonSet
+#     15555:8080 (stopped by cleanup); proxy_catalog_has
+#     matches without client credentials and proxy_write_status prints the 403;
+#     values-redirect.yaml equals values.yaml except redirect: "true"; and the
+#     redirect/proxy scenarios wire these helpers. --list extended = core +
+#     redirect proxy.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation; the sourced library (cleanup/setup_kind) reads
@@ -1970,6 +1985,448 @@ check "verify_gc_cronjob deletes the job even when the wait fails" \
 check "delete-gc scenario wires delete, real GC, blob assertions, and the CronJob" \
   delete_gc_scenario_wires_delete_gc_and_cronjob
 
+# ------------------------------------------- extended (redirect/proxy) helpers
+
+# make_extended_sandbox <dir>: extend the GC sandbox with the fakes the extended
+# helpers need: helm `status` (FAKE_HELM_STATUS, for ensure_base_install's reuse
+# vs install path); kubectl `get deployment` image (FAKE_DEPLOY_IMAGE, for
+# upgrade_chart's tag derivation), `get node` InternalIP (FAKE_NODE_IP),
+# `port-forward svc/drycc-storage` (a background process recording storage-pf.pid),
+# and the daemonset rollout/Ready wait; podman `run` (prints FAKE_IMAGE_DIGEST,
+# the containerized redirected pull); and a URL-aware curl readiness probe so the
+# registry (15000) and storage (9000) forwards each wait on their own live PID.
+make_extended_sandbox() {
+  local dir=$1
+  make_gc_sandbox "$dir"
+  ln -sf "$(command -v cp)" "$dir/cp"
+  cat > "$dir/helm" << EOF
+#!/usr/bin/env bash
+printf 'helm %s\n' "\$*" >> "$dir/helm.log"
+if [ "\$1" = "status" ]; then exit "\${FAKE_HELM_STATUS:-1}"; fi
+if [ "\$1" = "version" ]; then printf 'v4.2.0+g0646808\n'; fi
+exit 0
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "secret" ]; then
+  case "\$*" in
+    *'{.data.username}'*) printf '%s' "\${FAKE_REGISTRY_USERNAME-test-user}" | base64 | tr -d '\n' ;;
+    *'{.data.password}'*) printf '%s' "\${FAKE_REGISTRY_PASSWORD-test-password}" | base64 | tr -d '\n' ;;
+  esac
+  exit "\${FAKE_SECRET_GET_STATUS:-0}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "deployment" ]; then
+  printf '%s' "\${FAKE_DEPLOY_IMAGE:-registry.drycc.cc/drycc/registry:e2e-live-tag}"
+  exit 0
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "port-forward" ]; then
+  case "\$4" in
+    svc/drycc-storage) printf '%s\n' "\$\$" > "$dir/storage-pf.pid" ;;
+    daemonset/drycc-registry-proxy) printf '%s\n' "\$\$" > "$dir/proxy-pf.pid" ;;
+    *) printf '%s\n' "\$\$" > "$dir/pf.pid" ;;
+  esac
+  exec sleep "\${FAKE_PORT_FORWARD_SLEEP:-30}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "exec" ]; then
+  case "\$*" in
+    *"printenv DRYCC_REGISTRY_CONFIG"*) printf '%s' "\${FAKE_GC_CONFIG-/opt/drycc/registry/etc/config.yml}"; exit 0 ;;
+    *"printenv PATH"*) printf '%s' "\${FAKE_GC_PATH:-/usr/bin:/bin}"; exit 0 ;;
+    *"garbage-collect"*) printf '%s' "\${FAKE_GC_OUTPUT:-}"; exit "\${FAKE_GC_STATUS:-0}" ;;
+    *) printf '%s' "\${FAKE_EXEC_OUTPUT:-}"; exit "\${FAKE_EXEC_STATUS:-0}" ;;
+  esac
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "cronjob" ]; then
+  case "\$*" in *"-o yaml"*) printf '%s' "\${FAKE_CRONJOB_YAML:-}" ;; esac
+  exit "\${FAKE_CRONJOB_GET_STATUS:-0}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "create" ] && [ "\$4" = "serviceaccount" ]; then
+  printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n' "\$5"; exit 0
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "create" ] && [ "\$4" = "job" ]; then exit "\${FAKE_JOB_CREATE_STATUS:-0}"; fi
+if [ "\$1" = "-n" ] && [ "\$3" = "wait" ]; then exit "\${FAKE_JOB_WAIT_STATUS:-0}"; fi
+if [ "\$1" = "-n" ] && [ "\$3" = "delete" ] && [ "\$4" = "job" ]; then exit 0; fi
+if [ "\$1" = "create" ] && [ "\$2" = "namespace" ]; then
+  printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n' "\$3"
+fi
+case "\$*" in *' -f -') cat > "$dir/apply-stdin.yaml" ;; esac
+exit 0
+EOF
+  cat > "$dir/podman" << EOF
+#!/usr/bin/env bash
+logged=()
+redact=0
+for a in "\$@"; do
+  if [ "\$redact" = 1 ]; then logged+=(REDACTED); redact=0
+  elif [ "\$a" = "--creds" ]; then logged+=("\$a"); redact=1
+  else logged+=("\$a"); fi
+done
+printf 'podman %s\n' "\${logged[*]}" >> "$dir/podman.log"
+if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
+  [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
+  exit 0
+fi
+if [ "\$1" = "run" ]; then
+  printf '%s\n' "\${FAKE_IMAGE_DIGEST:-}"
+  exit "\${FAKE_PULL_STATUS:-0}"
+fi
+if [ "\$1" = "exec" ] && [ "\$3" = "crictl" ]; then
+  printf 'IMAGE TAG IMAGE ID SIZE\n'
+  [ -n "\${FAKE_CRICTL_IMAGES:-}" ] && printf '%s\n' "\$FAKE_CRICTL_IMAGES"
+  exit 0
+fi
+if [ "\$1" = "push" ]; then
+  if [ "\${FAKE_PUSH_STATUS:-0}" = "0" ] && [ "\${FAKE_DIGESTFILE_SKIP:-0}" != "1" ]; then
+    prev=
+    for a in "\$@"; do
+      if [ "\$prev" = "--digestfile" ]; then printf '%s\n' "\${FAKE_IMAGE_DIGEST:-}" > "\$a"; fi
+      prev=\$a
+    done
+  fi
+  exit "\${FAKE_PUSH_STATUS:-0}"
+fi
+if [ "\$1" = "pull" ]; then exit "\${FAKE_PULL_STATUS:-0}"; fi
+if [ "\$1" = "inspect" ]; then printf '%s\n' "\${FAKE_IMAGE_DIGEST:-}"; exit "\${FAKE_INSPECT_STATUS:-0}"; fi
+exit 0
+EOF
+  cat > "$dir/curl" << EOF
+#!/usr/bin/env bash
+logged=()
+redact=0
+for a in "\$@"; do
+  if [ "\$redact" = 1 ]; then logged+=(REDACTED); redact=0
+  elif [ "\$a" = "-u" ]; then logged+=("\$a"); redact=1
+  else logged+=("\$a"); fi
+done
+printf 'curl %s\n' "\${logged[*]}" >> "$dir/curl.log"
+case " \$* " in
+  *" -w "*) printf '%s' "\${FAKE_CURL_STATUS_CODE:-200}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
+  *" -D "*) printf '%s' "\${FAKE_CURL_HEADERS:-}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
+  *" -o /dev/null "*)
+    case " \$* " in
+      *9000*) pidfile="$dir/storage-pf.pid" ;;
+      *15555*) pidfile="$dir/proxy-pf.pid" ;;
+      *) pidfile="$dir/pf.pid" ;;
+    esac
+    if [ -f "\$pidfile" ] && kill -0 "\$(cat "\$pidfile" 2> /dev/null)" 2> /dev/null; then exit 0; fi
+    exit 7 ;;
+  *) printf '%s' "\${FAKE_CURL_BODY:-}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
+esac
+EOF
+  chmod +x "$dir/helm" "$dir/kubectl" "$dir/podman" "$dir/curl"
+}
+
+upgrade_chart_upgrades_with_version_and_preloaded_policy() {
+  local dir="$TEST_TMP/upgrade-version"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export VERSION=e2e-unit-tag
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    upgrade_chart "$TEST_TMP/fake-repo/_tests/values-redirect.yaml"
+  ) > /dev/null 2>&1 || return 1
+  grep -q "^helm dependency build $TEST_TMP/fake-repo/charts/registry$" "$dir/helm.log" || return 1
+  grep -q "^helm upgrade registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry -f $TEST_TMP/fake-repo/_tests/values-redirect.yaml --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
+  # An upgrade of an existing release, never a fresh --install.
+  ! grep -q 'upgrade --install' "$dir/helm.log"
+}
+
+upgrade_chart_derives_tag_from_live_deployment_without_version() {
+  local dir="$TEST_TMP/upgrade-derive"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    unset VERSION
+    export FAKE_DEPLOY_IMAGE=registry.drycc.cc/drycc/registry:e2e-live-tag
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    upgrade_chart "$TEST_TMP/fake-repo/_tests/values.yaml"
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'get deployment drycc-registry' "$dir/kubectl.log" || return 1
+  grep -q -- '--set imageTag=e2e-live-tag ' "$dir/helm.log"
+}
+
+ensure_base_install_reuses_existing_release() {
+  local dir="$TEST_TMP/ensure-reuse"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_HELM_STATUS=0
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    ensure_base_install
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^helm status registry -n drycc-registry$' "$dir/helm.log" || return 1
+  # Reuse never rebuilds/reinstalls; it only waits for the rollout.
+  [ ! -s "$dir/make.log" ] || return 1
+  ! grep -q 'upgrade --install' "$dir/helm.log" || return 1
+  grep -q 'rollout status deployment/drycc-registry' "$dir/kubectl.log"
+}
+
+ensure_base_install_installs_when_release_absent() {
+  local dir="$TEST_TMP/ensure-fresh"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_HELM_STATUS=1
+    export VERSION=e2e-unit-tag
+    export FAKE_CRICTL_IMAGES="$FAKE_CRICTL_ALL"
+    CLUSTER=drycc-registry-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    ensure_base_install
+  ) > /dev/null 2>&1 || return 1
+  # The full self-contained install path ran: build, fixture, chart install.
+  grep -q 'podman-build' "$dir/make.log" || return 1
+  grep -q 'apply -f '"$TEST_TMP"'/fake-repo/_tests/rustfs.yaml' "$dir/kubectl.log" || return 1
+  grep -q 'upgrade --install registry' "$dir/helm.log"
+}
+
+registry_storage_redirect_disable_reads_process_env() {
+  local dir="$TEST_TMP/redirect-env" out
+  make_extended_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_EXEC_OUTPUT=false
+    registry_storage_redirect_disable
+  ) || return 1
+  [ "$out" = "false" ] || return 1
+  # The value is read from a process environ scan, not the container printenv.
+  grep -q 'REGISTRY_STORAGE_REDIRECT_DISABLE' "$dir/kubectl.log" || return 1
+  # No process carrying the variable (empty output, non-zero exec) must fail.
+  (
+    export PATH="$dir"
+    export FAKE_EXEC_OUTPUT=
+    export FAKE_EXEC_STATUS=1
+    registry_storage_redirect_disable
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+registry_blob_headers_gets_blob_with_redacted_creds() {
+  local dir="$TEST_TMP/blob-headers" headers
+  make_extended_sandbox "$dir"
+  headers=$(
+    export PATH="$dir"
+    export FAKE_CURL_HEADERS
+    FAKE_CURL_HEADERS=$(printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: http://drycc-storage:9000/registry/docker/registry/v2/blobs/sha256/ab/abcdef/data?X-Amz-Signature=x\r\n\r\n')
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_blob_headers e2e sha256:abcdef
+  ) || return 1
+  printf '%s' "$headers" | grep -q '307' || return 1
+  printf '%s' "$headers" | grep -q 'drycc-storage:9000' || return 1
+  grep -q 'http://127.0.0.1:15000/v2/e2e/blobs/sha256:abcdef' "$dir/curl.log" || return 1
+  grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
+  ! grep -q 'test-password' "$dir/curl.log"
+}
+
+port_forward_storage_forwards_service_and_records_pid() {
+  local dir="$TEST_TMP/pf-storage"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    port_forward_storage
+    pid=$STORAGE_PORT_FORWARD_PID
+    [ -n "$pid" ] || exit 1
+    kill -0 "$pid" 2> /dev/null || exit 1
+    stop_port_forward_storage
+    ! kill -0 "$pid" 2> /dev/null || exit 1
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl -n drycc-registry port-forward svc/drycc-storage 9000:9000$' "$dir/kubectl.log"
+}
+
+cleanup_stops_the_storage_port_forward() {
+  local dir="$TEST_TMP/pf-storage-cleanup"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-registry-e2e-pf-storage-cleanup
+    KUBECONFIG=""
+    E2E_TMP="$dir"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    port_forward_storage
+    pid=$STORAGE_PORT_FORWARD_PID
+    cleanup
+    ! kill -0 "$pid" 2> /dev/null || exit 1
+  ) > /dev/null 2>&1
+}
+
+pull_image_ref_redirected_pulls_via_host_network_container() {
+  local dir="$TEST_TMP/redirect-pull-ok"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-e2e
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
+    pull_test_image_redirected
+  ) > /dev/null 2>&1 || return 1
+  # The pull runs in a host-network container with the hosts overlay bind mount.
+  grep -q '^podman run --rm --network host' "$dir/podman.log" || return 1
+  grep -q -- '-v '"$E2E_TMP"'/redirect-hosts:/etc/hosts:ro' "$dir/podman.log" || return 1
+  grep -q 'quay.io/podman/stable' "$dir/podman.log" || return 1
+  # Credentials are passed via the environment, never on the command line.
+  grep -q -- '-e REGISTRY_USERNAME -e REGISTRY_PASSWORD' "$dir/podman.log" || return 1
+  ! grep -q 'test-password' "$dir/podman.log" || return 1
+  # The hosts overlay maps drycc-storage to the host loopback.
+  grep -q '^127.0.0.1 drycc-storage$' "$E2E_TMP/redirect-hosts"
+}
+
+pull_image_ref_redirected_fails_on_mismatch_or_pull_error() {
+  local dir="$TEST_TMP/redirect-pull-bad" out status
+  make_extended_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_IMAGE_DIGEST=sha256:different-digest
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
+    pull_test_image_redirected 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'sha256:different-digest' || return 1
+  ! printf '%s' "$out" | grep -q 'test-password' || return 1
+  (
+    export PATH="$dir"
+    export FAKE_PULL_STATUS=1
+    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-e2e
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
+    pull_test_image_redirected
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+port_forward_proxy_forwards_daemonset_and_records_pid() {
+  local dir="$TEST_TMP/pf-proxy"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    port_forward_proxy
+    pid=$REGISTRY_PROXY_PORT_FORWARD_PID
+    [ -n "$pid" ] || exit 1
+    [ "$REGISTRY_PROXY_BASE" = "http://127.0.0.1:15555" ] || exit 1
+    kill -0 "$pid" 2> /dev/null || exit 1
+    stop_port_forward_proxy
+    ! kill -0 "$pid" 2> /dev/null || exit 1
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl -n drycc-registry port-forward daemonset/drycc-registry-proxy 15555:8080$' "$dir/kubectl.log"
+}
+
+cleanup_stops_the_proxy_port_forward() {
+  local dir="$TEST_TMP/pf-proxy-cleanup"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-registry-e2e-pf-proxy-cleanup
+    KUBECONFIG=""
+    E2E_TMP="$dir"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    port_forward_proxy
+    pid=$REGISTRY_PROXY_PORT_FORWARD_PID
+    cleanup
+    ! kill -0 "$pid" 2> /dev/null || exit 1
+  ) > /dev/null 2>&1
+}
+
+proxy_catalog_has_matches_without_client_credentials() {
+  local dir="$TEST_TMP/proxy-catalog"
+  make_extended_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='{"repositories":["e2e","other"]}'
+    REGISTRY_PROXY_BASE=http://172.18.0.2:5555
+    proxy_catalog_has e2e || exit 1
+    proxy_catalog_has missing && exit 1
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'http://172.18.0.2:5555/v2/_catalog' "$dir/curl.log" || return 1
+  # Unauthenticated: no -u credential is sent through the proxy.
+  ! grep -q -- '-u ' "$dir/curl.log"
+}
+
+proxy_write_status_prints_code_for_post_and_put() {
+  local dir="$TEST_TMP/proxy-write" out
+  make_extended_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_CURL_STATUS_CODE=403
+    REGISTRY_PROXY_BASE=http://172.18.0.2:5555
+    proxy_write_status POST
+  ) || return 1
+  [ "$out" = "403" ] || return 1
+  grep -q -- '-X POST' "$dir/curl.log" || return 1
+  grep -q 'http://172.18.0.2:5555/v2/e2e/blobs/uploads/' "$dir/curl.log" || return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS_CODE=403
+    REGISTRY_PROXY_BASE=http://172.18.0.2:5555
+    proxy_write_status PUT
+  ) > /dev/null 2>&1 || return 1
+  grep -q -- '-X PUT' "$dir/curl.log"
+}
+
+# Static scenario wiring: redirect upgrades to values-redirect.yaml, replaces the
+# pod, asserts the process env / 307 Location, pulls through the redirect, then
+# reverts to values.yaml and pulls again. proxy waits for the DaemonSet, forwards
+# it, and asserts the unauthenticated catalog, the 403 writes, and the 401.
+# The grep patterns match the scenario source literally ($variables intentional).
+# shellcheck disable=SC2016
+redirect_scenario_wires_upgrade_env_redirect_and_revert() {
+  local f="$SCRIPT_DIR/registry-e2e.sh"
+  grep -q 'ensure_base_install' "$f" || return 1
+  grep -q 'upgrade_chart "$REPO_ROOT/_tests/values-redirect.yaml"' "$f" || return 1
+  grep -q 'replace_registry_pod' "$f" || return 1
+  grep -q 'registry_storage_redirect_disable' "$f" || return 1
+  grep -q 'registry_blob_headers "$E2E_TEST_REPO" "$config"' "$f" || return 1
+  grep -q 'port_forward_storage' "$f" || return 1
+  grep -q 'pull_test_image_redirected' "$f" || return 1
+  grep -q 'upgrade_chart "$REPO_ROOT/_tests/values.yaml"' "$f" || return 1
+  grep -q 'drycc-storage:9000' "$f" || return 1
+}
+
+# shellcheck disable=SC2016
+proxy_scenario_wires_daemonset_forward_catalog_and_denied_writes() {
+  local f="$SCRIPT_DIR/registry-e2e.sh"
+  grep -q 'rollout status daemonset/drycc-registry-proxy' "$f" || return 1
+  grep -q 'port_forward_proxy' "$f" || return 1
+  grep -q 'proxy_catalog_has "$E2E_TEST_REPO"' "$f" || return 1
+  grep -q 'proxy_write_status "$method"' "$f" || return 1
+  grep -q 'assert_v2_status 401' "$f" || return 1
+}
+
+check "upgrade_chart upgrades with VERSION and IfNotPresent (never --install)" \
+  upgrade_chart_upgrades_with_version_and_preloaded_policy
+check "upgrade_chart derives imageTag from the live Deployment when VERSION is unset" \
+  upgrade_chart_derives_tag_from_live_deployment_without_version
+check "ensure_base_install reuses an existing release without rebuilding" \
+  ensure_base_install_reuses_existing_release
+check "ensure_base_install runs the full install when the release is absent" \
+  ensure_base_install_installs_when_release_absent
+check "registry_storage_redirect_disable reads the process env and fails when unset" \
+  registry_storage_redirect_disable_reads_process_env
+check "registry_blob_headers GETs the blob with redacted creds and captures headers" \
+  registry_blob_headers_gets_blob_with_redacted_creds
+check "port_forward_storage forwards svc/drycc-storage 9000:9000 and records/stops the PID" \
+  port_forward_storage_forwards_service_and_records_pid
+check "cleanup stops the recorded storage port-forward" \
+  cleanup_stops_the_storage_port_forward
+check "pull_test_image_redirected pulls via a host-network container with the hosts overlay" \
+  pull_image_ref_redirected_pulls_via_host_network_container
+check "pull_test_image_redirected fails on a digest mismatch or pull error" \
+  pull_image_ref_redirected_fails_on_mismatch_or_pull_error
+check "port_forward_proxy forwards daemonset/drycc-registry-proxy 15555:8080 and records/stops the PID" \
+  port_forward_proxy_forwards_daemonset_and_records_pid
+check "cleanup stops the recorded proxy port-forward" \
+  cleanup_stops_the_proxy_port_forward
+check "proxy_catalog_has matches exact membership without client credentials" \
+  proxy_catalog_has_matches_without_client_credentials
+check "proxy_write_status prints the HTTP code for POST and PUT" \
+  proxy_write_status_prints_code_for_post_and_put
+check "redirect scenario wires upgrade, env/307 assertions, redirect pull, and revert" \
+  redirect_scenario_wires_upgrade_env_redirect_and_revert
+check "proxy scenario wires the DaemonSet, forward, catalog, denied writes, and 401" \
+  proxy_scenario_wires_daemonset_forward_catalog_and_denied_writes
+
 # ------------------------------------------------------- fixture static checks
 
 # The fixture must wire exactly what the chart's on-cluster storage mode
@@ -2038,6 +2495,23 @@ check "rustfs.yaml never pre-creates the registry bucket" \
 check "values.yaml keeps the default on-cluster storage mode and fixed credentials" \
   values_yaml_keeps_default_on_cluster_storage_mode
 
+# values-redirect.yaml must be identical to values.yaml except redirect: "true".
+# Compare the non-comment lines so the variant header comment is allowed; the
+# only differing data line must be the redirect value.
+values_redirect_yaml_matches_base_except_redirect() {
+  local base="$SCRIPT_DIR/values.yaml" variant="$SCRIPT_DIR/values-redirect.yaml"
+  [ -f "$variant" ] || return 1
+  # Every non-comment, non-redirect data line must be identical...
+  [ "$(grep -v '^#' "$base" | grep -v '^redirect:')" \
+    = "$(grep -v '^#' "$variant" | grep -v '^redirect:')" ] || return 1
+  # ...and the redirect value is the only difference: false -> true.
+  grep -q '^redirect: "false"$' "$base" || return 1
+  grep -q '^redirect: "true"$' "$variant"
+}
+
+check "values-redirect.yaml is identical to values.yaml except redirect: true" \
+  values_redirect_yaml_matches_base_except_redirect
+
 # ------------------------------------------------------------- orchestrator
 
 # The orchestrator must list the registered core scenarios, and must
@@ -2065,7 +2539,9 @@ orchestrator_extended_list_ok() {
 auth
 push-pull
 persistence
-delete-gc" ]
+delete-gc
+redirect
+proxy" ]
 }
 
 orchestrator_unknown_scenario_fails() {

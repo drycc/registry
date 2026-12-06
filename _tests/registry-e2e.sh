@@ -67,8 +67,23 @@ export PATH="$E2E_TMP/bin:$PATH"
 # deleted image's unique config blob is removed from RustFS while the
 # retained image's blob survives and still pulls; it also runs a one-off
 # job from the daily GC CronJob.
+#
+# Extended scenarios are self-contained: each ensures the base install exists
+# (ensure_base_install) so `E2E_ONLY=<scenario>` works on a fresh cluster.
+# `redirect` upgrades the chart to values-redirect.yaml, replaces the registry
+# pod (the redirect value lives in registry-secret, so the pod template is
+# unchanged and helm alone never rolls it), asserts the server process sets
+# REGISTRY_STORAGE_REDIRECT_DISABLE=false, that a blob GET answers 307 with a
+# RustFS Location, and that a real podman pull still succeeds with the same
+# digest by following the redirect; it then reverts to values.yaml and proves
+# the blob GET is 200 again and the image still pulls. `proxy` asserts the
+# drycc-registry-proxy DaemonSet has a Ready pod, that an unauthenticated
+# GET /v2/_catalog through the node hostPort (5555) lists the pushed repository
+# (nginx injects the Basic Authorization header), that POST/PUT through the
+# proxy are denied (403, nginx limit_except), and that the registry's own
+# endpoint still requires auth (401).
 CORE_SCENARIOS=(install auth push-pull persistence delete-gc)
-EXTENDED_SCENARIOS=()
+EXTENDED_SCENARIOS=(redirect proxy)
 
 scenario_install() {
   build_and_load
@@ -241,6 +256,111 @@ scenario_delete_gc() {
   pull_test_image_v2
 
   verify_gc_cronjob
+}
+
+# scenario_redirect: prove the S3 storage redirect end-to-end. Self-contained:
+# ensure_base_install, then push e2e:v1. Upgrade to values-redirect.yaml and
+# replace the registry pod (the redirect value is stored in registry-secret, so
+# the Deployment pod template is unchanged and helm upgrade alone never rolls
+# the pods; the secretKeyRef env is resolved at pod start). Assert the server
+# process sets REGISTRY_STORAGE_REDIRECT_DISABLE=false, a blob GET answers 307
+# with a Location pointing at the RustFS endpoint, and a real podman pull still
+# succeeds with the same manifest digest by following the redirect (the pull
+# runs in a host-network container with a hosts overlay + a RustFS port-forward,
+# because the host cannot resolve the in-cluster drycc-storage name without
+# root). Then revert to values.yaml, replace the pod, and assert the blob GET is
+# 200 again and the image still pulls. Credentials are never printed.
+scenario_redirect() {
+  ensure_base_install
+  registry_credentials
+  restart_port_forward
+  push_test_image
+
+  local config headers status location
+
+  upgrade_chart "$REPO_ROOT/_tests/values-redirect.yaml"
+  replace_registry_pod
+
+  log "assert the registry server process sets REGISTRY_STORAGE_REDIRECT_DISABLE=false"
+  [ "$(registry_storage_redirect_disable)" = "false" ] \
+    || fail "REGISTRY_STORAGE_REDIRECT_DISABLE is not false after enabling the redirect"
+
+  config=$(registry_manifest_config_digest "$E2E_TEST_REPO" "$REGISTRY_PUSHED_DIGEST") \
+    || fail "could not read the v1 manifest config digest"
+
+  log "assert a blob GET through the forward returns 307 with a RustFS Location"
+  headers=$(registry_blob_headers "$E2E_TEST_REPO" "$config") \
+    || fail "redirected blob GET request failed"
+  status=$(printf '%s\n' "$headers" | awk 'NR == 1 { print $2 }')
+  [ "$status" = "307" ] \
+    || fail "redirected blob GET: expected HTTP 307, got ${status:-none}"
+  location=$(printf '%s\n' "$headers" | grep -i '^Location:' | head -n 1)
+  printf '%s' "$location" | grep -Fq 'drycc-storage:9000' \
+    || fail "redirect Location does not point at the RustFS endpoint: $location"
+
+  log "assert podman pull still succeeds with the same digest (client follows the redirect)"
+  port_forward_storage
+  pull_test_image_redirected
+  stop_port_forward_storage
+
+  upgrade_chart "$REPO_ROOT/_tests/values.yaml"
+  replace_registry_pod
+
+  log "assert the redirect is disabled again (REGISTRY_STORAGE_REDIRECT_DISABLE=true)"
+  [ "$(registry_storage_redirect_disable)" = "true" ] \
+    || fail "REGISTRY_STORAGE_REDIRECT_DISABLE is not true after reverting"
+
+  log "assert the blob GET no longer redirects (200) and the image still pulls"
+  headers=$(registry_blob_headers "$E2E_TEST_REPO" "$config") \
+    || fail "reverted blob GET request failed"
+  status=$(printf '%s\n' "$headers" | awk 'NR == 1 { print $2 }')
+  [ "$status" = "200" ] \
+    || fail "reverted blob GET: expected HTTP 200, got ${status:-none}"
+  pull_test_image
+}
+
+# scenario_proxy: prove the node registry-proxy DaemonSet. Self-contained:
+# ensure_base_install, then push e2e:v1 so the catalog is concrete. Assert the
+# DaemonSet has a Ready pod, then reach the proxy nginx through a host
+# port-forward (port_forward_proxy). The chart exposes the proxy via hostPort
+# 5555, but under rootless podman the host->node hostPort return path does not
+# deliver the response (node-local 5555 answers 200, the host curl gets an empty
+# reply), so the forward to the DaemonSet pod is the portable path that
+# exercises the identical nginx behavior. Through the proxy: an unauthenticated
+# GET /v2/_catalog lists e2e (nginx injects the registry-secret Basic
+# Authorization header), POST/PUT to the blob-upload endpoint are denied (403,
+# nginx limit_except GET HEAD OPTIONS { deny all; }), and the registry's own
+# endpoint (the 15000 forward) still requires auth (401 without credentials).
+scenario_proxy() {
+  ensure_base_install
+  registry_credentials
+  restart_port_forward
+  push_test_image
+
+  log "assert the registry-proxy DaemonSet has a Ready pod"
+  kubectl -n "$REGISTRY_NAMESPACE" rollout status daemonset/drycc-registry-proxy --timeout=300s \
+    || fail "registry-proxy DaemonSet did not roll out"
+  wait_for 120 kubectl -n "$REGISTRY_NAMESPACE" wait --for=condition=Ready \
+    pod -l app=drycc-registry-proxy --timeout=10s \
+    || fail "registry-proxy pod did not become Ready"
+
+  port_forward_proxy
+
+  log "assert unauthenticated GET $REGISTRY_PROXY_BASE/v2/_catalog lists $E2E_TEST_REPO (proxy injects auth)"
+  proxy_catalog_has "$E2E_TEST_REPO" \
+    || fail "proxy catalog does not list $E2E_TEST_REPO without client credentials"
+
+  log "assert POST and PUT through the proxy are denied (403)"
+  local method status
+  for method in POST PUT; do
+    status=$(proxy_write_status "$method") || fail "proxy $method request failed"
+    [ "$status" = "403" ] \
+      || fail "proxy $method: expected HTTP 403, got ${status:-none}"
+  done
+
+  log "assert the registry's own endpoint still requires auth (401 without credentials)"
+  assert_v2_status 401 > /dev/null \
+    || fail "registry endpoint did not require auth (401) while the proxy bypasses it"
 }
 
 selected_scenarios() {
