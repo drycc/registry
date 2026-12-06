@@ -12,6 +12,10 @@
 #   E2E_ONLY=<scenario>    run one scenario
 #   RUSTFS_IMAGE           digest-pinned RustFS fixture image preloaded into
 #                          kind (see _tests/README.md for the default)
+#   VERSION                registry image tag built and installed
+#                          (default: e2e-<git short sha>-<epoch>)
+#   CODENAME               base image codename for make podman-build
+#                          (default: trixie)
 #
 # Scenario names use hyphens everywhere the user sees them; they map to
 # scenario_<underscored> shell functions below.
@@ -39,15 +43,35 @@ fi
 export CLUSTER KUBECONFIG
 export PATH="$E2E_TMP/bin:$PATH"
 
-# Scenario registry. `smoke` is a temporary no-op so the harness skeleton
-# can be exercised end to end (preflight, cluster create, cleanup) before
-# any real scenario exists; the install task replaces it with `install`
-# and the storage/chart assertions.
-CORE_SCENARIOS=(smoke)
+# Scenario registry. `install` builds and preloads the images, installs
+# the RustFS storage fixture and the registry chart in its default
+# on-cluster storage mode, and asserts the install contract: Deployment
+# Ready, the init-created bucket, the htpasswd file, and the 401 Basic
+# challenge on unauthenticated /v2/.
+CORE_SCENARIOS=(install)
 EXTENDED_SCENARIOS=()
 
-scenario_smoke() {
-  log "smoke: harness preflight only; no chart assertions registered yet"
+scenario_install() {
+  build_and_load
+  install_storage_fixture
+  install_chart
+  wait_registry_ready
+
+  log "assert the registry bucket exists (created by init-registry)"
+  # install-stack adds /opt/drycc/rclone/bin to PATH only for the image
+  # entrypoint; kubectl exec sees the image ENV PATH, so use the absolute
+  # path of the same rclone binary init-registry used to create the bucket.
+  wait_for 60 registry_pod_exec /opt/drycc/rclone/bin/rclone lsd storage:registry \
+    || fail "bucket registry not found (rclone lsd storage:registry)"
+
+  # Presence only: the htpasswd contents and the password are never printed.
+  log "assert the htpasswd file exists and is non-empty in the registry pod"
+  registry_pod_exec test -s /opt/drycc/registry/etc/htpasswd \
+    || fail "htpasswd file missing or empty in the registry pod"
+
+  log "assert unauthenticated GET /v2/ returns 401 with Basic realm=basic-realm"
+  wait_for 60 registry_unauthenticated_401 \
+    || fail 'unauthenticated GET /v2/ did not return 401 with WWW-Authenticate: Basic realm="basic-realm"'
 }
 
 selected_scenarios() {

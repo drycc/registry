@@ -66,6 +66,13 @@ REGISTRY_NAMESPACE=drycc-registry
 # digest-pinned reference (content verification) and re-tags before saving.
 RUSTFS_IMAGE=${RUSTFS_IMAGE:-docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c}
 
+# Image references the chart renders with its default values
+# (imageRegistry: registry.drycc.cc, imageOrg: drycc): the built registry
+# image and the python-dev init-container image. install_chart does not
+# override imageRegistry/imageOrg, so the preloaded references must match.
+REGISTRY_IMAGE_REPO=registry.drycc.cc/drycc/registry
+PYTHON_DEV_IMAGE=registry.drycc.cc/drycc/python-dev:latest
+
 # ------------------------------------------------------- install helpers
 
 # kind_load_retry <archive>: kind load image-archive with bounded retries
@@ -126,6 +133,84 @@ install_storage_fixture() {
     | kubectl apply -f -
   kubectl apply -f "$REPO_ROOT/_tests/rustfs.yaml"
   kubectl -n "$REGISTRY_NAMESPACE" rollout status deployment/drycc-storage --timeout=300s
+}
+
+# assert_preloaded_images <repository:tag>...: every reference must exist
+# in the owned control-plane node's containerd image store, so no pod ever
+# needs in-cluster registry egress. Only names are printed, never content.
+assert_preloaded_images() {
+  local node="$CLUSTER-control-plane"
+  local listing ref repo tag
+  listing=$(podman exec "$node" crictl images) \
+    || fail "crictl images failed in $node"
+  for ref in "$@"; do
+    repo=${ref%:*}
+    tag=${ref##*:}
+    if ! printf '%s\n' "$listing" | awk -v r="$repo" -v t="$tag" \
+      '$1 == r && $2 == t { found = 1 } END { exit !found }'; then
+      fail "preloaded image missing from $node: $ref"
+    fi
+    log "preloaded image present in $node: $repo:$tag"
+  done
+}
+
+# build_and_load: build the registry image with a unique per-run tag and
+# preload it, the python-dev init image, and the RustFS fixture image into
+# this run's kind cluster. VERSION defaults to e2e-<git short sha>-<epoch>
+# (unique per run, traceable to the commit) and is exported for
+# install_chart's --set imageTag. CODENAME selects the base image tag the
+# Dockerfile builds from (the CI build secret's current value is trixie).
+build_and_load() {
+  require_cmd make git
+  VERSION=${VERSION:-e2e-$(git -C "$REPO_ROOT" rev-parse --short HEAD)-$(date +%s)}
+  export VERSION
+  log "build registry image $REGISTRY_IMAGE_REPO:$VERSION"
+  make -C "$REPO_ROOT" podman-build \
+    DRYCC_REGISTRY=registry.drycc.cc VERSION="$VERSION" CODENAME="${CODENAME:-trixie}"
+  kind_load_image "$REGISTRY_IMAGE_REPO:$VERSION"
+  kind_load_image "$PYTHON_DEV_IMAGE"
+  kind_load_image "$RUSTFS_IMAGE"
+  assert_preloaded_images \
+    "$REGISTRY_IMAGE_REPO:$VERSION" "$PYTHON_DEV_IMAGE" "${RUSTFS_IMAGE%%@*}"
+}
+
+# install_chart: resolve the common library dependency from the Drycc OCI
+# registry, then install the chart in its DEFAULT on-cluster storage mode
+# (_tests/values.yaml carries no storage overrides). Images are preloaded
+# into kind, so the pull policy must be IfNotPresent, never Always.
+install_chart() {
+  local tag=${VERSION:?VERSION is not set; build_and_load must run first}
+  log "helm dependency build charts/registry (common from oci://registry.drycc.cc)"
+  helm dependency build "$REPO_ROOT/charts/registry"
+  log "install registry chart into $REGISTRY_NAMESPACE with imageTag=$tag"
+  helm upgrade --install registry "$REPO_ROOT/charts/registry" \
+    -n "$REGISTRY_NAMESPACE" --create-namespace \
+    -f "$REPO_ROOT/_tests/values.yaml" \
+    --set imageTag="$tag" \
+    --set imagePullPolicy=IfNotPresent
+}
+
+# wait_registry_ready: bounded wait for the registry Deployment rollout.
+wait_registry_ready() {
+  kubectl -n "$REGISTRY_NAMESPACE" rollout status deployment/drycc-registry --timeout=300s
+}
+
+# registry_pod_exec <command...>: run a command in the registry pod.
+registry_pod_exec() {
+  kubectl -n "$REGISTRY_NAMESPACE" exec deploy/drycc-registry -- "$@"
+}
+
+# registry_unauthenticated_401: an in-pod unauthenticated GET /v2/ must
+# answer 401 with the Basic challenge main.go configures
+# (REGISTRY_AUTH_HTPASSWD_REALM=basic-realm). Header names are matched
+# case-insensitively: Go canonicalizes WWW-Authenticate to
+# Www-Authenticate on the wire. Only response headers are printed, never
+# credentials.
+registry_unauthenticated_401() {
+  local headers
+  headers=$(registry_pod_exec curl -sS -o /dev/null -D - http://127.0.0.1:5000/v2/) || return 1
+  printf '%s' "$headers" | grep -Eq '^HTTP/[0-9.]+ 401' || return 1
+  printf '%s' "$headers" | grep -Fqi 'WWW-Authenticate: Basic realm="basic-realm"'
 }
 
 # Rootless podman needs cgroup v2 (with user delegation) for kind nodes;

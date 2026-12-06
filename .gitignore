@@ -1,3 +1,5 @@
 contrib/ci/tmp/
 .vscode/
 rootfs/opt/registry/sbin
+charts/*/Chart.lock
+charts/*/charts/

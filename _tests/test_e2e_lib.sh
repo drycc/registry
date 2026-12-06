@@ -31,6 +31,19 @@
 #     disposable emptyDir, and never pre-creates the registry bucket.
 #   - values.yaml keeps the chart's default on-cluster storage mode (no
 #     storage overrides) and fixes the registry credentials and redirect.
+#   - build_and_load builds via `make podman-build` with a unique per-run
+#     VERSION (git short sha + epoch by default, overridable), preloads the
+#     built registry image, python-dev:latest, and the digest-pinned RustFS
+#     image, and asserts every repository:tag with crictl images inside the
+#     owned control-plane container; a missing image fails the run.
+#   - install_chart runs `helm dependency build` before `helm upgrade
+#     --install` with the fixed namespace, _tests/values.yaml, the built
+#     imageTag, and imagePullPolicy=IfNotPresent (never Always, no storage
+#     overrides); it fails loudly when VERSION is unset.
+#   - wait_registry_ready bounds the Deployment rollout wait;
+#     registry_pod_exec execs into deploy/drycc-registry in the fixed
+#     namespace; registry_unauthenticated_401 accepts only a 401 with the
+#     Basic realm="basic-realm" challenge (case-insensitive header match).
 #   - registry-e2e.sh --list matches the scenario registry for both
 #     PROFILE=core and PROFILE=extended, and unknown scenarios fail.
 
@@ -585,13 +598,17 @@ check "setup_kind fails when podman is missing" \
 # ------------------------------------------------- storage fixture helpers
 
 # make_install_sandbox <dir>: a restricted PATH directory with fake
-# helm/kubectl/podman/kind that record invocations, plus coreutils symlinks.
-# podman `image exists` succeeds unless FAKE_IMAGE_EXISTS=1 (forces a pull).
+# helm/kubectl/podman/kind/make that record invocations, plus coreutils
+# symlinks. podman `image exists` succeeds unless FAKE_IMAGE_EXISTS=1
+# (forces a pull). podman `exec <node> crictl images` prints
+# FAKE_CRICTL_IMAGES lines (and, with FAKE_CRICTL_REGISTRY_VERSION=1, a
+# registry row tagged with the exported VERSION, for the default-tag test).
+# kubectl `exec` prints FAKE_EXEC_OUTPUT and exits FAKE_EXEC_STATUS.
 make_install_sandbox() {
   local dir=$1
   mkdir -p "$dir"
   local tool
-  for tool in awk bash cat env grep head mkdir rm sleep tail tr; do
+  for tool in awk bash cat date env git grep head mkdir rm sleep tail tr; do
     ln -sf "$(command -v "$tool")" "$dir/$tool"
   done
   cat > "$dir/helm" << EOF
@@ -606,6 +623,10 @@ if [ "\$1" = "create" ] && [ "\$2" = "namespace" ]; then
   # Model --dry-run=client -o yaml so the piped apply sees a real manifest.
   printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n' "\$3"
 fi
+if [ "\$1" = "-n" ] && [ "\$3" = "exec" ]; then
+  printf '%s' "\${FAKE_EXEC_OUTPUT:-}"
+  exit "\${FAKE_EXEC_STATUS:-0}"
+fi
 case "\$*" in
   *' -f -') cat > "$dir/apply-stdin.yaml" ;;
 esac
@@ -617,6 +638,14 @@ printf 'podman %s\n' "\$*" >> "$dir/podman.log"
 if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
   [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
 fi
+if [ "\$1" = "exec" ] && [ "\$3" = "crictl" ]; then
+  printf 'IMAGE TAG IMAGE ID SIZE\n'
+  [ -n "\${FAKE_CRICTL_IMAGES:-}" ] && printf '%s\n' "\$FAKE_CRICTL_IMAGES"
+  if [ "\${FAKE_CRICTL_REGISTRY_VERSION:-0}" = "1" ]; then
+    printf 'registry.drycc.cc/drycc/registry %s fakeid 100MB\n' "\${VERSION:-missing}"
+  fi
+  exit 0
+fi
 exit 0
 EOF
   cat > "$dir/kind" << EOF
@@ -624,7 +653,12 @@ EOF
 printf 'kind %s\n' "\$*" >> "$dir/kind.log"
 exit 0
 EOF
-  chmod +x "$dir/helm" "$dir/kubectl" "$dir/podman" "$dir/kind"
+  cat > "$dir/make" << EOF
+#!/usr/bin/env bash
+printf 'make %s\n' "\$*" >> "$dir/make.log"
+exit 0
+EOF
+  chmod +x "$dir/helm" "$dir/kubectl" "$dir/podman" "$dir/kind" "$dir/make"
 }
 
 # The default RUSTFS_IMAGE is digest-pinned (database precedent): pull by
@@ -677,6 +711,218 @@ check "install_storage_fixture pulls by digest, re-tags, preloads, applies, wait
   install_storage_fixture_preloads_digest_and_applies
 check "install_storage_fixture honors a tag-only RUSTFS_IMAGE override" \
   install_storage_fixture_tag_only_override_uses_exists_path
+
+# ------------------------------------------------- build_and_load / install
+
+# The crictl listing every image preloaded: the built registry image, the
+# python-dev init image, and the tag form of the digest-pinned RustFS image.
+FAKE_CRICTL_ALL='registry.drycc.cc/drycc/registry e2e-unit-tag fakeid1 100MB
+registry.drycc.cc/drycc/python-dev latest fakeid2 200MB
+docker.io/rustfs/rustfs 1.0.7 fakeid3 300MB'
+
+build_and_load_builds_preloads_and_asserts_all_images() {
+  local dir="$TEST_TMP/build-load"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export VERSION=e2e-unit-tag
+    export FAKE_CRICTL_IMAGES="$FAKE_CRICTL_ALL"
+    CLUSTER=drycc-registry-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    build_and_load
+  ) > /dev/null 2>&1 || return 1
+  # make podman-build with the chart's image repository and the run's tag.
+  grep -q "^make -C $TEST_TMP/fake-repo podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=e2e-unit-tag CODENAME=trixie$" "$dir/make.log" || return 1
+  # The built registry image is saved by tag and loaded with retries helper.
+  grep -q "^podman save --format docker-archive -o $E2E_TMP/registry.drycc.cc_drycc_registry_e2e-unit-tag.tar registry.drycc.cc/drycc/registry:e2e-unit-tag$" "$dir/podman.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/registry.drycc.cc_drycc_registry_e2e-unit-tag.tar --name drycc-registry-e2e-test$" "$dir/kind.log" || return 1
+  # The init-container image is preloaded via the exists-or-pull path.
+  grep -q "^podman image exists registry.drycc.cc/drycc/python-dev:latest$" "$dir/podman.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/registry.drycc.cc_drycc_python-dev_latest.tar --name drycc-registry-e2e-test$" "$dir/kind.log" || return 1
+  # The RustFS fixture image keeps the digest pull + re-tag preload path.
+  local pinned='docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'
+  grep -q "^podman pull $pinned$" "$dir/podman.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/docker.io_rustfs_rustfs_1.0.7.tar --name drycc-registry-e2e-test$" "$dir/kind.log" || return 1
+  # Every repository:tag is asserted in the owned control-plane container.
+  grep -q "^podman exec drycc-registry-e2e-test-control-plane crictl images$" "$dir/podman.log"
+}
+
+build_and_load_default_version_is_git_sha_plus_epoch() {
+  local dir="$TEST_TMP/build-load-default-version"
+  make_install_sandbox "$dir"
+  # Remove the symlink first: writing through it would target the host git.
+  rm -f "$dir/git"
+  cat > "$dir/git" << 'EOF'
+#!/usr/bin/env bash
+printf 'abc1234\n'
+EOF
+  chmod +x "$dir/git"
+  (
+    export PATH="$dir"
+    unset VERSION
+    export FAKE_CRICTL_REGISTRY_VERSION=1
+    export FAKE_CRICTL_IMAGES='registry.drycc.cc/drycc/python-dev latest fakeid2 200MB
+docker.io/rustfs/rustfs 1.0.7 fakeid3 300MB'
+    CLUSTER=drycc-registry-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    build_and_load
+  ) > /dev/null 2>&1 || return 1
+  grep -Eq "^make -C $TEST_TMP/fake-repo podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=e2e-abc1234-[0-9]+ CODENAME=trixie$" "$dir/make.log"
+}
+
+build_and_load_honors_codename_override() {
+  local dir="$TEST_TMP/build-load-codename"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export VERSION=e2e-unit-tag
+    export CODENAME=bookworm
+    export FAKE_CRICTL_IMAGES="$FAKE_CRICTL_ALL"
+    CLUSTER=drycc-registry-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    build_and_load
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'CODENAME=bookworm$' "$dir/make.log"
+}
+
+build_and_load_fails_when_an_image_is_missing_from_crictl() {
+  local dir="$TEST_TMP/build-load-missing" out status
+  make_install_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export VERSION=e2e-unit-tag
+    # The built registry image never made it into the node's image store.
+    export FAKE_CRICTL_IMAGES='registry.drycc.cc/drycc/python-dev latest fakeid2 200MB
+docker.io/rustfs/rustfs 1.0.7 fakeid3 300MB'
+    CLUSTER=drycc-registry-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    build_and_load 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'registry.drycc.cc/drycc/registry:e2e-unit-tag'
+}
+
+install_chart_builds_dependency_then_installs_with_preloaded_policy() {
+  local dir="$TEST_TMP/install-chart"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export VERSION=e2e-unit-tag
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_chart
+  ) > /dev/null 2>&1 || return 1
+  # The OCI common dependency is built before the install.
+  [ "$(head -n 1 "$dir/helm.log")" = "helm dependency build $TEST_TMP/fake-repo/charts/registry" ] || return 1
+  grep -q "^helm upgrade --install registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry --create-namespace -f $TEST_TMP/fake-repo/_tests/values.yaml --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
+  # Images are preloaded: never Always; the chart default storage mode
+  # stays untouched (no storage overrides on the command line).
+  ! grep -q 'imagePullPolicy=Always' "$dir/helm.log" || return 1
+  ! grep -Eq 'storage(Endpoint|Accesskey|Secretkey|Bucket|PathStyle)' "$dir/helm.log"
+}
+
+install_chart_fails_without_version() {
+  local dir="$TEST_TMP/install-chart-no-version" out status
+  make_install_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    unset VERSION
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_chart 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'VERSION' || return 1
+  [ ! -s "$dir/helm.log" ]
+}
+
+wait_registry_ready_bounds_the_rollout_wait() {
+  local dir="$TEST_TMP/wait-registry"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    wait_registry_ready
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl -n drycc-registry rollout status deployment/drycc-registry --timeout=300s$' "$dir/kubectl.log"
+}
+
+registry_pod_exec_targets_the_deployment_in_the_fixed_namespace() {
+  local dir="$TEST_TMP/pod-exec"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    registry_pod_exec /opt/drycc/rclone/bin/rclone lsd storage:registry
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl -n drycc-registry exec deploy/drycc-registry -- /opt/drycc/rclone/bin/rclone lsd storage:registry$' "$dir/kubectl.log"
+}
+
+# kubectl exec sees the image ENV PATH, not init-stack's profile.d PATH:
+# the bucket assertion must use rclone's absolute install-stack path.
+install_scenario_uses_absolute_rclone_path() {
+  grep -q 'registry_pod_exec /opt/drycc/rclone/bin/rclone lsd storage:registry' \
+    "$SCRIPT_DIR/registry-e2e.sh"
+}
+
+registry_unauthenticated_401_accepts_the_basic_realm_challenge() {
+  local dir="$TEST_TMP/auth-401-ok"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    # Go canonicalizes the header to Www-Authenticate; curl -D emits CRLF.
+    export FAKE_EXEC_OUTPUT
+    FAKE_EXEC_OUTPUT=$(printf 'HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Basic realm="basic-realm"\r\nContent-Type: application/json\r\n\r\n')
+    registry_unauthenticated_401
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl -n drycc-registry exec deploy/drycc-registry -- curl -sS -o /dev/null -D - http://127.0.0.1:5000/v2/$' "$dir/kubectl.log"
+}
+
+registry_unauthenticated_401_rejects_other_responses() {
+  local dir="$TEST_TMP/auth-401-bad"
+  make_install_sandbox "$dir"
+  local response
+  for response in \
+    'HTTP/1.1 200 OK' \
+    'HTTP/1.1 401 Unauthorized' \
+    'HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Basic realm="other-realm"'
+  do
+    (
+      export PATH="$dir"
+      export FAKE_EXEC_OUTPUT
+      FAKE_EXEC_OUTPUT=$(printf '%b\r\n\r\n' "$response")
+      registry_unauthenticated_401
+    ) > /dev/null 2>&1 && return 1
+  done
+  # A failing curl (pod unreachable) must also be rejected.
+  (
+    export PATH="$dir"
+    export FAKE_EXEC_STATUS=1
+    registry_unauthenticated_401
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+check "build_and_load builds with a unique tag, preloads all images, asserts crictl" \
+  build_and_load_builds_preloads_and_asserts_all_images
+check "build_and_load derives a git-sha+epoch VERSION when unset" \
+  build_and_load_default_version_is_git_sha_plus_epoch
+check "build_and_load honors a CODENAME override" \
+  build_and_load_honors_codename_override
+check "build_and_load fails when an image is missing from the node" \
+  build_and_load_fails_when_an_image_is_missing_from_crictl
+check "install_chart builds the OCI dependency then installs with IfNotPresent" \
+  install_chart_builds_dependency_then_installs_with_preloaded_policy
+check "install_chart fails loudly when VERSION is unset" \
+  install_chart_fails_without_version
+check "wait_registry_ready bounds the registry rollout wait" \
+  wait_registry_ready_bounds_the_rollout_wait
+check "registry_pod_exec execs into deploy/drycc-registry in drycc-registry" \
+  registry_pod_exec_targets_the_deployment_in_the_fixed_namespace
+check "install scenario asserts the bucket via rclone's absolute path" \
+  install_scenario_uses_absolute_rclone_path
+check "registry_unauthenticated_401 accepts 401 with Basic realm=basic-realm" \
+  registry_unauthenticated_401_accepts_the_basic_realm_challenge
+check "registry_unauthenticated_401 rejects 200, missing/wrong realm, curl failure" \
+  registry_unauthenticated_401_rejects_other_responses
 
 # ------------------------------------------------------- fixture static checks
 
@@ -756,7 +1002,7 @@ orchestrator_list_ok() {
   out=$(E2E_KEEP=1 bash "$SCRIPT_DIR/registry-e2e.sh" --list 2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = "smoke" ]
+  [ "$out" = "install" ]
 }
 
 orchestrator_extended_list_ok() {
@@ -765,7 +1011,7 @@ orchestrator_extended_list_ok() {
     2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = "smoke" ]
+  [ "$out" = "install" ]
 }
 
 orchestrator_unknown_scenario_fails() {

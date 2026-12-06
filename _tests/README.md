@@ -5,13 +5,54 @@
 `registry-e2e.sh` is the component E2E orchestrator; `e2e_lib.sh` holds the
 shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `e2e_cluster_name`, `setup_kind`, `cleanup`, `dump_diagnostics`,
-`kind_load_image`, and `install_storage_fixture`), mirroring the
-Passport/Gateway harness conventions.
+`kind_load_image`, `install_storage_fixture`, `build_and_load`,
+`install_chart`, `wait_registry_ready`, `registry_pod_exec`, and
+`registry_unauthenticated_401`), mirroring the Passport/Gateway harness
+conventions.
 
-The scenario registry currently holds only a temporary no-op `smoke`
-scenario so the harness skeleton (preflight, cluster create, cleanup) can
-be exercised end to end. The install task replaces it with `install` and
-the storage/chart assertions; no real scenario is registered yet.
+The core scenario registry holds `install`: build and preload the images,
+install the RustFS storage fixture and the registry chart in its default
+on-cluster storage mode, then assert the install contract with bounded
+waits — the registry Deployment is Ready, the `registry` bucket exists
+(created by `init-registry`, checked with
+`/opt/drycc/rclone/bin/rclone lsd storage:registry` — the absolute path is
+required because `install-stack` adds rclone to PATH only for the image
+entrypoint, while `kubectl exec` sees the image ENV PATH),
+the htpasswd file exists and is non-empty in the pod (presence only; its
+contents and the password are never printed), and an unauthenticated
+in-pod `GET /v2/` returns 401 with `WWW-Authenticate: Basic
+realm="basic-realm"`.
+
+### Build, preload, and chart install
+
+`build_and_load` runs `make podman-build` with a unique per-run
+`VERSION=e2e-<git short sha>-<epoch>` (overridable via the environment) and
+`DRYCC_REGISTRY=registry.drycc.cc`, so the built image reference matches
+the chart's default `imageRegistry`/`imageOrg`. `CODENAME` (default
+`trixie`, the CI build secret's current value) selects the base image tag.
+It then preloads three images into the run's kind cluster via
+`kind_load_image`: the built `registry:$VERSION`, the
+`registry.drycc.cc/drycc/python-dev:latest` init-container image, and the
+digest-pinned RustFS fixture image. Every `repository:tag` is asserted
+with `crictl images` inside the run's own control-plane container
+(`podman exec <cluster>-control-plane crictl images`), so no pod depends
+on in-cluster registry egress.
+
+`install_chart` runs `helm dependency build charts/registry` first (the
+chart depends on `common ~1.1.6` from `oci://registry.drycc.cc/drycc/charts`;
+the generated `Chart.lock` and `charts/*/charts/` are gitignored, matching
+the Controller/Passport convention), then:
+
+```bash
+helm upgrade --install registry charts/registry \
+  -n drycc-registry --create-namespace \
+  -f _tests/values.yaml \
+  --set imageTag=$VERSION --set imagePullPolicy=IfNotPresent
+```
+
+Images are preloaded, so the pull policy is `IfNotPresent`, never
+`Always`. No storage overrides are passed: the chart default on-cluster
+mode is the production path.
 
 ### Storage fixture (RustFS) and the chart's on-cluster storage mode
 
@@ -86,7 +127,7 @@ scenarios assert that behavior.
 make test-e2e             # PROFILE=core
 make test-e2e-extended    # PROFILE=extended
 _tests/registry-e2e.sh --list
-_tests/registry-e2e.sh --only smoke
+_tests/registry-e2e.sh --only install
 ```
 
 Environment:
@@ -99,6 +140,10 @@ Environment:
 - `RUSTFS_IMAGE` — RustFS fixture image preloaded into kind (default: the
   digest-pinned `docker.io/rustfs/rustfs:1.0.7` above). A tag-only override
   uses the exists-or-pull preload path.
+- `VERSION` — registry image tag built and installed (default:
+  `e2e-<git short sha>-<epoch>`, unique per run).
+- `CODENAME` — base image codename passed to `make podman-build`
+  (default: `trixie`).
 
 Each fresh run creates a unique `drycc-registry-e2e-<pid>-<epoch>` cluster.
 `cleanup` deletes only that cluster (never a blanket `kind delete
@@ -113,7 +158,7 @@ orchestrator maps them to `scenario_<underscored>` functions.
 bash _tests/test_e2e_lib.sh
 ```
 
-Runs with host bash only: fake `kind`/`kubectl`/`helm`/`podman`
+Runs with host bash only: fake `kind`/`kubectl`/`helm`/`podman`/`make`
 executables record their arguments, so no cluster is created and no image
 is pulled. Covers missing-tool failure, cluster naming, cleanup surgery
 (including the inherited-KUBECONFIG case and the never-blanket-delete
@@ -121,7 +166,16 @@ guarantee), the podman provider/cgroup preflight, host kind/helm version
 acceptance and recording (kind v0.33.0, helm v3.22.1) plus helm v2
 rejection, `install_storage_fixture` (digest pull, re-tag, archive preload,
 namespace ensure, apply, rollout wait, and the tag-only override path),
-static checks on `rustfs.yaml` (Service/Secret wiring, image pin,
-readiness probe, emptyDir, no bucket pre-creation) and `values.yaml`
+`build_and_load` (the `make podman-build` invocation, all three image
+preloads, the `crictl images` assertion in the owned control-plane
+container, the git-sha+epoch default VERSION, the CODENAME override, and
+loud failure when an image is missing), `install_chart` (dependency build
+before install, the exact install command with `IfNotPresent` and no
+storage overrides, loud failure when VERSION is unset),
+`wait_registry_ready`, `registry_pod_exec` (plus the scenario's
+absolute-path rclone bucket assertion), `registry_unauthenticated_401`
+(401 + Basic realm acceptance; 200, missing/wrong realm, and curl failure
+rejection), static checks on `rustfs.yaml` (Service/Secret wiring, image
+pin, readiness probe, emptyDir, no bucket pre-creation) and `values.yaml`
 (default on-cluster storage mode, fixed credentials), and the
 orchestrator `--list`/unknown-scenario behavior.
