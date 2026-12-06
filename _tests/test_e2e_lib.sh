@@ -68,6 +68,23 @@
 #     registry_path_listing lists recursively and sorts; the push-pull and
 #     persistence scenarios wire these helpers, the pod replacement by app
 #     label, the Ready re-wait, and the forward restart.
+#   - push_test_image_v2/pull_test_image_v2 push/pull the distinct alpine
+#     image as e2e:v2 (shared push_image_ref/pull_image_ref cores);
+#     registry_blob_path formats the blob data object path;
+#     registry_path_absent requires an empty listing AND a succeeding rclone;
+#     registry_manifest_config_digest parses .config.digest as JSON;
+#     registry_manifest_status prints the HTTP code; registry_delete_manifest
+#     accepts only 202; registry_tag_absent matches exact non-membership —
+#     all without leaking the -u credential and none treating a curl/rclone
+#     error as success. run_real_gc execs start-registry garbage-collect
+#     --delete-untagged with the pod config and a rclone-augmented PATH, and
+#     fails on a GC error or empty config. verify_gc_cronjob asserts the daily
+#     CronJob and its --dry-run --delete-untagged template, ensures the
+#     drycc-controller ServiceAccount, runs a one-off job, waits for
+#     completion, and always deletes the job (even when the wait fails). The
+#     delete-gc scenario wires the two pushes, the v1 delete, the real GC,
+#     the v1-blob-gone/v2-blob-present assertions, the v2 pull-back, and the
+#     CronJob check.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation; the sourced library (cleanup/setup_kind) reads
@@ -1542,6 +1559,417 @@ check "persistence scenario replaces the pod, waits Ready, restarts the forward"
 check "push-pull scenario asserts catalog, tags, and stored repository objects" \
   push_pull_scenario_asserts_catalog_tags_and_repository_objects
 
+# ------------------------------------------------------- delete / GC helpers
+
+# make_gc_sandbox <dir>: extend the push sandbox with GC-aware fakes. The
+# curl fake gains a `-w` branch (prints FAKE_CURL_STATUS_CODE) so the
+# manifest status/DELETE helpers can read a canned HTTP code, distinct from
+# the port-forward readiness probe. The kubectl fake models `exec` for
+# `printenv DRYCC_REGISTRY_CONFIG` / `printenv PATH` / the garbage-collect
+# invocation (FAKE_GC_CONFIG/FAKE_GC_PATH/FAKE_GC_STATUS) and rclone lsf
+# (FAKE_EXEC_OUTPUT/FAKE_EXEC_STATUS), plus the CronJob get/create-job/wait/
+# delete-job/ServiceAccount calls verify_gc_cronjob makes.
+make_gc_sandbox() {
+  local dir=$1
+  make_push_sandbox "$dir"
+  cat > "$dir/curl" << EOF
+#!/usr/bin/env bash
+logged=()
+redact=0
+for a in "\$@"; do
+  if [ "\$redact" = 1 ]; then logged+=(REDACTED); redact=0
+  elif [ "\$a" = "-u" ]; then logged+=("\$a"); redact=1
+  else logged+=("\$a"); fi
+done
+printf 'curl %s\n' "\${logged[*]}" >> "$dir/curl.log"
+case " \$* " in
+  *" -w "*) printf '%s' "\${FAKE_CURL_STATUS_CODE:-200}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
+  *" -D "*) printf '%s' "\${FAKE_CURL_HEADERS:-}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
+  *" -o /dev/null "*)
+    if [ -f "$dir/pf.pid" ] && kill -0 "\$(cat "$dir/pf.pid" 2> /dev/null)" 2> /dev/null; then
+      exit 0
+    fi
+    exit 7 ;;
+  *) printf '%s' "\${FAKE_CURL_BODY:-}"; exit "\${FAKE_CURL_STATUS:-0}" ;;
+esac
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "secret" ]; then
+  case "\$*" in
+    *'{.data.username}'*) printf '%s' "\${FAKE_REGISTRY_USERNAME-test-user}" | base64 | tr -d '\n' ;;
+    *'{.data.password}'*) printf '%s' "\${FAKE_REGISTRY_PASSWORD-test-password}" | base64 | tr -d '\n' ;;
+  esac
+  exit "\${FAKE_SECRET_GET_STATUS:-0}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "port-forward" ]; then
+  printf '%s\n' "\$\$" > "$dir/pf.pid"
+  exec sleep "\${FAKE_PORT_FORWARD_SLEEP:-30}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "exec" ]; then
+  case "\$*" in
+    *"printenv DRYCC_REGISTRY_CONFIG"*) printf '%s' "\${FAKE_GC_CONFIG-/opt/drycc/registry/etc/config.yml}"; exit 0 ;;
+    *"printenv PATH"*) printf '%s' "\${FAKE_GC_PATH:-/usr/bin:/bin}"; exit 0 ;;
+    *"garbage-collect"*) printf '%s' "\${FAKE_GC_OUTPUT:-}"; exit "\${FAKE_GC_STATUS:-0}" ;;
+    *) printf '%s' "\${FAKE_EXEC_OUTPUT:-}"; exit "\${FAKE_EXEC_STATUS:-0}" ;;
+  esac
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "cronjob" ]; then
+  case "\$*" in
+    *"-o yaml"*) printf '%s' "\${FAKE_CRONJOB_YAML:-}" ;;
+  esac
+  exit "\${FAKE_CRONJOB_GET_STATUS:-0}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "create" ] && [ "\$4" = "serviceaccount" ]; then
+  printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n' "\$5"
+  exit 0
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "create" ] && [ "\$4" = "job" ]; then
+  exit "\${FAKE_JOB_CREATE_STATUS:-0}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "wait" ]; then
+  exit "\${FAKE_JOB_WAIT_STATUS:-0}"
+fi
+if [ "\$1" = "-n" ] && [ "\$3" = "delete" ] && [ "\$4" = "job" ]; then
+  exit 0
+fi
+case "\$*" in
+  *' -f -') cat > "$dir/gc-apply-stdin.yaml" ;;
+esac
+exit 0
+EOF
+  chmod +x "$dir/curl" "$dir/kubectl"
+}
+
+push_test_image_v2_pulls_tags_pushes_and_records_digest() {
+  local dir="$TEST_TMP/push-v2-ok"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_IMAGE_EXISTS=1
+    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-v2
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    push_test_image_v2 || exit 1
+    [ "$REGISTRY_PUSHED_DIGEST_V2" = "sha256:pushed-digest-v2" ] || exit 1
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^podman pull docker.io/library/alpine:3.20$' "$dir/podman.log" || return 1
+  grep -q '^podman tag docker.io/library/alpine:3.20 127.0.0.1:15000/e2e:v2$' "$dir/podman.log" || return 1
+  grep -q "^podman push --creds REDACTED --tls-verify=false --digestfile $E2E_TMP/registry-pushed-digest-v2 127.0.0.1:15000/e2e:v2$" "$dir/podman.log" || return 1
+  ! grep -q 'test-password' "$dir/podman.log" || return 1
+}
+
+pull_test_image_v2_pulls_and_compares_digest() {
+  local dir="$TEST_TMP/pull-v2-ok"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_IMAGE_DIGEST=sha256:pushed-digest-v2
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    REGISTRY_PUSHED_DIGEST_V2=sha256:pushed-digest-v2
+    pull_test_image_v2
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^podman pull --creds REDACTED --tls-verify=false 127.0.0.1:15000/e2e:v2$' "$dir/podman.log" || return 1
+  ! grep -q 'test-password' "$dir/podman.log" || return 1
+}
+
+registry_blob_path_formats_the_data_object() {
+  local out
+  out=$(registry_blob_path sha256:abcdef0123456789)
+  [ "$out" = "registry/docker/registry/v2/blobs/sha256/ab/abcdef0123456789/data" ]
+}
+
+registry_path_absent_requires_empty_listing_and_rclone_success() {
+  local dir="$TEST_TMP/path-absent"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_EXEC_OUTPUT=
+    registry_path_absent registry/docker/registry/v2/blobs/sha256/ab/abcdef/data || exit 1
+    # A non-empty listing means the blob is still present.
+    export FAKE_EXEC_OUTPUT='data'
+    registry_path_absent registry/docker/registry/v2/blobs/sha256/ab/abcdef/data && exit 1
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl -n drycc-registry exec deploy/drycc-registry -- /opt/drycc/rclone/bin/rclone lsf storage:registry/registry/docker/registry/v2/blobs/sha256/ab/abcdef/data$' "$dir/kubectl.log" || return 1
+  # A failing rclone must never be treated as "absent".
+  (
+    export PATH="$dir"
+    export FAKE_EXEC_STATUS=1
+    registry_path_absent registry/docker/registry/v2/blobs/sha256/ab/abcdef/data
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+registry_manifest_config_digest_parses_config() {
+  local dir="$TEST_TMP/config-digest-ok" out
+  make_gc_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_CURL_BODY='{"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:cfgdigest"}}'
+    REGISTRY_USERNAME=test-user
+    REGISTRY_PASSWORD=test-password
+    registry_manifest_config_digest e2e sha256:manifestdigest
+  ) || return 1
+  [ "$out" = "sha256:cfgdigest" ] || return 1
+  grep -q 'http://127.0.0.1:15000/v2/e2e/manifests/sha256:manifestdigest' "$dir/curl.log" || return 1
+  grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
+  ! grep -q 'test-password' "$dir/curl.log" || return 1
+}
+
+registry_manifest_config_digest_fails_on_bad_json_missing_config_or_curl_error() {
+  local dir="$TEST_TMP/config-digest-bad"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='not-json'
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_manifest_config_digest e2e sha256:m
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='{"layers":[]}'
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_manifest_config_digest e2e sha256:m
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS=7
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_manifest_config_digest e2e sha256:m
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+registry_manifest_status_prints_the_http_code() {
+  local dir="$TEST_TMP/manifest-status" out
+  make_gc_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_CURL_STATUS_CODE=404
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_manifest_status e2e sha256:m
+  ) || return 1
+  [ "$out" = "404" ] || return 1
+  grep -q 'http://127.0.0.1:15000/v2/e2e/manifests/sha256:m' "$dir/curl.log" || return 1
+  ! grep -q 'test-password' "$dir/curl.log" || return 1
+}
+
+registry_delete_manifest_accepts_202_only() {
+  local dir="$TEST_TMP/delete-ok"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS_CODE=202
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_delete_manifest e2e sha256:m
+  ) > /dev/null 2>&1 || return 1
+  grep -q -- '-X DELETE' "$dir/curl.log" || return 1
+  grep -q 'http://127.0.0.1:15000/v2/e2e/manifests/sha256:m' "$dir/curl.log" || return 1
+  grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
+  ! grep -q 'test-password' "$dir/curl.log" || return 1
+  # Any non-202 status or a curl error must fail.
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS_CODE=404
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_delete_manifest e2e sha256:m
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS=7
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_delete_manifest e2e sha256:m
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+registry_tag_absent_matches_exact_non_membership() {
+  local dir="$TEST_TMP/tag-absent"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_BODY='{"name":"e2e","tags":["v2"]}'
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_tag_absent e2e v1 || exit 1
+    registry_tag_absent e2e v2 && exit 1
+    # A null tags field means nothing is present.
+    export FAKE_CURL_BODY='{"name":"e2e","tags":null}'
+    registry_tag_absent e2e v1 || exit 1
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  # A curl error must never be treated as "absent".
+  (
+    export PATH="$dir"
+    export FAKE_CURL_STATUS=7
+    export FAKE_CURL_BODY='{"name":"e2e","tags":["v2"]}'
+    REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
+    registry_tag_absent e2e v1
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+run_real_gc_execs_garbage_collect_with_delete_untagged() {
+  local dir="$TEST_TMP/gc-ok"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    run_real_gc
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'printenv DRYCC_REGISTRY_CONFIG' "$dir/kubectl.log" || return 1
+  grep -q '/bin/start-registry garbage-collect /opt/drycc/registry/etc/config.yml --delete-untagged' "$dir/kubectl.log" || return 1
+  # The rclone bin dir is prepended to the pod PATH for the exec invocation.
+  grep -q 'PATH=/opt/drycc/rclone/bin:' "$dir/kubectl.log" || return 1
+}
+
+run_real_gc_fails_on_gc_error_or_empty_config() {
+  local dir="$TEST_TMP/gc-bad"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_GC_STATUS=1
+    run_real_gc
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_GC_CONFIG=
+    run_real_gc
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+# The FAKE_CRONJOB_YAML literal carries ${DRYCC_REGISTRY_CONFIG} verbatim to
+# match the chart template, not a shell expansion (SC2016).
+# shellcheck disable=SC2016
+verify_gc_cronjob_asserts_template_runs_and_deletes_job() {
+  local dir="$TEST_TMP/cronjob-ok"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CRONJOB_YAML='args:
+- /usr/bin/env
+- bash
+- -ec
+- |
+  start-registry garbage-collect ${DRYCC_REGISTRY_CONFIG} --dry-run --delete-untagged'
+    verify_gc_cronjob
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'get cronjob drycc-registry-cronjob-daily' "$dir/kubectl.log" || return 1
+  grep -q 'create serviceaccount drycc-controller' "$dir/kubectl.log" || return 1
+  grep -q 'create job --from=cronjob/drycc-registry-cronjob-daily registry-e2e-gc-check' "$dir/kubectl.log" || return 1
+  grep -q 'wait --for=condition=complete job/registry-e2e-gc-check --timeout=300s' "$dir/kubectl.log" || return 1
+  grep -q 'delete job registry-e2e-gc-check' "$dir/kubectl.log" || return 1
+}
+
+# shellcheck disable=SC2016
+verify_gc_cronjob_fails_on_missing_cronjob_or_args() {
+  local dir="$TEST_TMP/cronjob-bad"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CRONJOB_GET_STATUS=1
+    verify_gc_cronjob
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CRONJOB_YAML='args: ["something-else"]'
+    verify_gc_cronjob
+  ) > /dev/null 2>&1 && return 1
+  # garbage-collect and --dry-run present but --delete-untagged missing: the
+  # documented command is incomplete, so it must still fail.
+  (
+    export PATH="$dir"
+    export FAKE_CRONJOB_YAML='start-registry garbage-collect ${DRYCC_REGISTRY_CONFIG} --dry-run'
+    verify_gc_cronjob
+  ) > /dev/null 2>&1 && return 1
+  return 0
+}
+
+# kubectl's YAML re-marshaling can fold the multi-line GC script across output
+# lines, breaking a contiguous full-command match. The token-level check must
+# still accept it (YAML folding breaks only at spaces, never within a token).
+# shellcheck disable=SC2016
+verify_gc_cronjob_matches_folded_gc_script() {
+  local dir="$TEST_TMP/cronjob-folded"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CRONJOB_YAML='args:
+- /usr/bin/env
+- bash
+- -ec
+- "# run garbage collect\nstart-registry garbage-collect ${DRYCC_REGISTRY_CONFIG}
+  --dry-run --delete-untagged\n"'
+    verify_gc_cronjob
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'create job --from=cronjob/drycc-registry-cronjob-daily registry-e2e-gc-check' "$dir/kubectl.log" || return 1
+}
+
+# shellcheck disable=SC2016
+verify_gc_cronjob_deletes_job_even_when_wait_fails() {
+  local dir="$TEST_TMP/cronjob-waitfail"
+  make_gc_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CRONJOB_YAML='start-registry garbage-collect ${DRYCC_REGISTRY_CONFIG} --dry-run --delete-untagged'
+    export FAKE_JOB_WAIT_STATUS=1
+    verify_gc_cronjob
+  ) > /dev/null 2>&1 && return 1
+  # The one-off job is still deleted even though the wait failed.
+  grep -q 'delete job registry-e2e-gc-check' "$dir/kubectl.log" || return 1
+}
+
+# Static scenario wiring: delete-gc pushes both images, deletes the v1
+# manifest, runs the real GC, asserts the v1 blob gone / v2 blob present,
+# pulls v2 back, and verifies the CronJob. The grep patterns match the
+# scenario source literally ($variables inside single quotes are intentional).
+# shellcheck disable=SC2016
+delete_gc_scenario_wires_delete_gc_and_cronjob() {
+  local f="$SCRIPT_DIR/registry-e2e.sh"
+  grep -q 'push_test_image_v2' "$f" || return 1
+  grep -q 'registry_delete_manifest "$E2E_TEST_REPO" "$REGISTRY_PUSHED_DIGEST"' "$f" || return 1
+  grep -q 'run_real_gc' "$f" || return 1
+  grep -q 'registry_path_absent "$v1_blob"' "$f" || return 1
+  grep -q 'registry_path_exists "$v2_blob"' "$f" || return 1
+  grep -q 'pull_test_image_v2' "$f" || return 1
+  grep -q 'verify_gc_cronjob' "$f" || return 1
+}
+
+check "push_test_image_v2 pulls alpine, retags e2e:v2, pushes, records the digest" \
+  push_test_image_v2_pulls_tags_pushes_and_records_digest
+check "pull_test_image_v2 pulls e2e:v2 with redacted creds and matches the digest" \
+  pull_test_image_v2_pulls_and_compares_digest
+check "registry_blob_path formats the blob data object path" \
+  registry_blob_path_formats_the_data_object
+check "registry_path_absent requires an empty listing and a succeeding rclone" \
+  registry_path_absent_requires_empty_listing_and_rclone_success
+check "registry_manifest_config_digest parses the config digest without leaking creds" \
+  registry_manifest_config_digest_parses_config
+check "registry_manifest_config_digest fails on bad JSON, missing config, or curl error" \
+  registry_manifest_config_digest_fails_on_bad_json_missing_config_or_curl_error
+check "registry_manifest_status prints the HTTP status code" \
+  registry_manifest_status_prints_the_http_code
+check "registry_delete_manifest accepts only 202 and never leaks the credential" \
+  registry_delete_manifest_accepts_202_only
+check "registry_tag_absent matches exact non-membership and rejects curl errors" \
+  registry_tag_absent_matches_exact_non_membership
+check "run_real_gc execs start-registry garbage-collect --delete-untagged" \
+  run_real_gc_execs_garbage_collect_with_delete_untagged
+check "run_real_gc fails loudly on a GC error or an empty config" \
+  run_real_gc_fails_on_gc_error_or_empty_config
+check "verify_gc_cronjob asserts the template, runs the job, and deletes it" \
+  verify_gc_cronjob_asserts_template_runs_and_deletes_job
+check "verify_gc_cronjob fails on a missing CronJob or missing GC args" \
+  verify_gc_cronjob_fails_on_missing_cronjob_or_args
+check "verify_gc_cronjob matches a folded multi-line GC script (token-level)" \
+  verify_gc_cronjob_matches_folded_gc_script
+check "verify_gc_cronjob deletes the job even when the wait fails" \
+  verify_gc_cronjob_deletes_job_even_when_wait_fails
+check "delete-gc scenario wires delete, real GC, blob assertions, and the CronJob" \
+  delete_gc_scenario_wires_delete_gc_and_cronjob
+
 # ------------------------------------------------------- fixture static checks
 
 # The fixture must wire exactly what the chart's on-cluster storage mode
@@ -1623,7 +2051,8 @@ orchestrator_list_ok() {
   [ "$out" = "install
 auth
 push-pull
-persistence" ]
+persistence
+delete-gc" ]
 }
 
 orchestrator_extended_list_ok() {
@@ -1635,7 +2064,8 @@ orchestrator_extended_list_ok() {
   [ "$out" = "install
 auth
 push-pull
-persistence" ]
+persistence
+delete-gc" ]
 }
 
 orchestrator_unknown_scenario_fails() {

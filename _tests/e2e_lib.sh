@@ -314,52 +314,90 @@ REGISTRY_S3_ROOT=registry
 # Manifest digest recorded by push_test_image and compared by pull_test_image.
 REGISTRY_PUSHED_DIGEST=
 
-# push_test_image: pull the pinned echo image on the host (exists-or-pull,
-# the kind_load_image convention for tag-only references), retag it to the
-# local forward reference, push it with the registry-secret credentials
-# (never printed), and record the pushed manifest digest into
-# REGISTRY_PUSHED_DIGEST for the pull-back comparison. The digest comes
+# Second, distinct image for the delete-gc scenario: a pinned small alpine
+# tag with no layers in common with the echo image, so each image's config
+# blob is a unique, concrete garbage-collection target. Overridable for
+# development. E2E_TEST_TAG_V2 is its tag in the same e2e repository.
+E2E_TEST_IMAGE_V2=${E2E_TEST_IMAGE_V2:-docker.io/library/alpine:3.20}
+E2E_TEST_TAG_V2=v2
+# Manifest digest recorded by push_test_image_v2 / compared by pull_test_image_v2.
+REGISTRY_PUSHED_DIGEST_V2=
+
+# push_image_ref <image> <tag> <digestfile> <out-var>: pull <image> on the
+# host (exists-or-pull, the kind_load_image convention for tag-only
+# references), retag it to the local forward reference with <tag>, push it
+# with the registry-secret credentials (never printed), and store the pushed
+# manifest digest into the variable named by <out-var>. The digest comes
 # from podman push --digestfile (the pushed manifest itself): podman can
 # recompress blobs on push, so the local image's .Digest may differ from
 # the manifest the registry actually stores.
-push_test_image() {
-  local ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$E2E_TEST_TAG"
-  local digestfile="$E2E_TMP/registry-pushed-digest"
-  log "push $ref (from $E2E_TEST_IMAGE)"
-  podman image exists "$E2E_TEST_IMAGE" || podman pull "$E2E_TEST_IMAGE" \
-    || fail "could not pull the test image $E2E_TEST_IMAGE"
-  podman tag "$E2E_TEST_IMAGE" "$ref" \
-    || fail "could not tag $E2E_TEST_IMAGE as $ref"
+push_image_ref() {
+  local image=$1 tag=$2 digestfile=$3 outvar=$4 digest
+  local ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$tag"
+  log "push $ref (from $image)"
+  podman image exists "$image" || podman pull "$image" \
+    || fail "could not pull the test image $image"
+  podman tag "$image" "$ref" \
+    || fail "could not tag $image as $ref"
   # Never read a stale digest file from an earlier push.
   rm -f "$digestfile"
   podman push --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" --tls-verify=false \
     --digestfile "$digestfile" "$ref" \
     || fail "podman push to $ref failed"
-  REGISTRY_PUSHED_DIGEST=$(cat "$digestfile" 2> /dev/null) \
+  digest=$(cat "$digestfile" 2> /dev/null) \
     || fail "podman push did not record a digest file for $ref"
-  case "$REGISTRY_PUSHED_DIGEST" in
+  case "$digest" in
     sha256:*) ;;
-    *) fail "pushed manifest digest is not a sha256 digest: ${REGISTRY_PUSHED_DIGEST:-empty}" ;;
+    *) fail "pushed manifest digest is not a sha256 digest: ${digest:-empty}" ;;
   esac
-  log "pushed manifest digest $REGISTRY_PUSHED_DIGEST"
+  printf -v "$outvar" '%s' "$digest"
+  log "pushed manifest digest $digest"
 }
 
-# pull_test_image: pull the pushed reference back through the forward and
-# verify the pulled manifest digest equals REGISTRY_PUSHED_DIGEST. Fails
-# loudly when no digest was recorded (push_test_image must run first).
-pull_test_image() {
-  local ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$E2E_TEST_TAG" pulled
-  [ -n "${REGISTRY_PUSHED_DIGEST:-}" ] \
-    || fail "REGISTRY_PUSHED_DIGEST is unset; push_test_image must run first"
+# push_test_image: push the pinned echo image as e2e:v1, recording the pushed
+# manifest digest into REGISTRY_PUSHED_DIGEST for the pull-back comparison.
+push_test_image() {
+  push_image_ref "$E2E_TEST_IMAGE" "$E2E_TEST_TAG" \
+    "$E2E_TMP/registry-pushed-digest" REGISTRY_PUSHED_DIGEST
+}
+
+# push_test_image_v2: push the distinct alpine image as e2e:v2, recording the
+# pushed manifest digest into REGISTRY_PUSHED_DIGEST_V2.
+push_test_image_v2() {
+  push_image_ref "$E2E_TEST_IMAGE_V2" "$E2E_TEST_TAG_V2" \
+    "$E2E_TMP/registry-pushed-digest-v2" REGISTRY_PUSHED_DIGEST_V2
+}
+
+# pull_image_ref <tag> <expected-digest>: pull the forward reference with
+# <tag> back through the forward and verify the pulled manifest digest equals
+# <expected-digest>. Fails loudly when no digest was recorded (the matching
+# push must run first).
+pull_image_ref() {
+  local tag=$1 expected=$2 pulled
+  local ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$tag"
+  [ -n "$expected" ] \
+    || fail "no pushed digest recorded for $ref; the push must run first"
   log "pull $ref back through the forward"
   podman pull --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" --tls-verify=false "$ref" \
     || fail "podman pull of $ref failed"
   pulled=$(podman inspect --format '{{.Digest}}' "$ref") \
     || fail "could not inspect the pulled image digest for $ref"
-  if [ "$pulled" != "$REGISTRY_PUSHED_DIGEST" ]; then
-    fail "pulled digest $pulled does not match pushed digest $REGISTRY_PUSHED_DIGEST"
+  if [ "$pulled" != "$expected" ]; then
+    fail "pulled digest $pulled does not match pushed digest $expected"
   fi
   log "pulled manifest digest matches the pushed digest"
+}
+
+# pull_test_image: pull e2e:v1 back and compare against REGISTRY_PUSHED_DIGEST.
+pull_test_image() {
+  pull_image_ref "$E2E_TEST_TAG" "${REGISTRY_PUSHED_DIGEST:-}"
+}
+
+# pull_test_image_v2: pull e2e:v2 back and compare against
+# REGISTRY_PUSHED_DIGEST_V2 (used after GC to prove the retained image is
+# unchanged).
+pull_test_image_v2() {
+  pull_image_ref "$E2E_TEST_TAG_V2" "${REGISTRY_PUSHED_DIGEST_V2:-}"
 }
 
 # registry_catalog_has <repository>: authenticated GET /v2/_catalog through
@@ -420,6 +458,165 @@ registry_path_listing() {
   listing=$(registry_pod_exec /opt/drycc/rclone/bin/rclone lsf --recursive "storage:registry/$1") \
     || return 1
   printf '%s\n' "$listing" | sort
+}
+
+# ---------------------------------------------------- delete / GC helpers
+
+# Manifest media types the registry may store for a podman push (OCI or
+# Docker schema 2). Sent as the Accept header on manifest GET/DELETE so the
+# registry serves/deletes the stored manifest regardless of which format
+# podman negotiated.
+REGISTRY_MANIFEST_ACCEPT='application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+
+# registry_path_absent <prefix>: the symmetric counterpart of
+# registry_path_exists — rclone must succeed AND list nothing under the
+# prefix. A failing rclone is never treated as "absent" (that would mask a
+# storage outage as a successful garbage collection).
+registry_path_absent() {
+  local prefix=$1 listing
+  listing=$(registry_pod_exec /opt/drycc/rclone/bin/rclone lsf "storage:registry/$prefix") \
+    || return 1
+  [ -z "$listing" ]
+}
+
+# registry_blob_path <sha256:hex>: the storage object path of a blob's data
+# under the S3 rootdirectory: <root>/docker/registry/v2/blobs/sha256/<first2>
+#/<full-hex>/data. Used to assert a specific unreferenced blob is removed by
+# GC while a referenced one survives.
+registry_blob_path() {
+  local hex=${1#sha256:}
+  printf '%s/docker/registry/v2/blobs/sha256/%s/%s/data' \
+    "$REGISTRY_S3_ROOT" "${hex:0:2}" "$hex"
+}
+
+# registry_manifest_config_digest <repo> <digest>: GET the stored manifest by
+# digest through the forward and print its config blob digest (.config.digest
+# parsed as JSON). The config blob is unique per image here (the two test
+# images share no layers), so it is a concrete GC target. On a curl/JSON
+# error or a non-sha256 config digest, report on stderr (the manifest body
+# carries no credentials) and return 1. The -u credential is never printed.
+registry_manifest_config_digest() {
+  local repo=$1 digest=$2 body config
+  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest") || return 1
+  config=$(printf '%s' "$body" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+sys.stdout.write((data.get("config") or {}).get("digest") or "")
+') || return 1
+  case "$config" in
+    sha256:*) ;;
+    *)
+      printf 'manifest %s has no sha256 config digest; body: %s\n' "$digest" "$body" >&2
+      return 1
+      ;;
+  esac
+  printf '%s' "$config"
+}
+
+# registry_manifest_status <repo> <digest>: GET the manifest by digest through
+# the forward and print only the HTTP status code (no body). Used to assert a
+# deleted manifest answers 404. Returns curl's exit status on a request error.
+registry_manifest_status() {
+  local repo=$1 digest=$2
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest"
+}
+
+# registry_delete_manifest <repo> <digest>: DELETE the manifest by digest
+# through the forward with the registry-secret credentials; accept only 202
+# Accepted. On any other status or a curl error, report the expected/actual
+# code on stderr (never the credential) and return 1.
+registry_delete_manifest() {
+  local repo=$1 digest=$2 status
+  status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    -X DELETE -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest") || return 1
+  if [ "$status" != "202" ]; then
+    printf 'DELETE of %s manifest %s: expected HTTP 202, got %s\n' \
+      "$repo" "$digest" "${status:-none}" >&2
+    return 1
+  fi
+}
+
+# registry_tag_absent <repo> <tag>: authenticated GET /v2/<repo>/tags/list
+# must succeed and NOT contain the tag (exact JSON non-membership; a null
+# tags field matches nothing). A curl/JSON error is never treated as
+# "absent". The -u credential is never printed.
+registry_tag_absent() {
+  local repo=$1 tag=$2 body
+  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/tags/list") || return 1
+  printf '%s' "$body" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+sys.exit(0 if sys.argv[1] not in (data.get("tags") or []) else 1)
+' "$tag"
+}
+
+# run_real_gc: run the registry's real garbage collection in the pod via
+# start-registry (main.go translates the DRYCC_STORAGE_* env into the S3
+# driver env, so the GC targets the RustFS bucket, not the filesystem
+# config). --delete-untagged sweeps manifests no tag references and the
+# blobs they alone referenced. The config path is read from the pod env
+# (DRYCC_REGISTRY_CONFIG). start-registry re-runs init-registry, which calls
+# rclone/htpasswd by name; kubectl exec sees the image ENV PATH (not the
+# install-stack entrypoint PATH), so prepend the rclone bin dir to the pod
+# PATH for this invocation. The GC rewrites storage and must exit 0.
+run_real_gc() {
+  local config pod_path
+  config=$(registry_pod_exec printenv DRYCC_REGISTRY_CONFIG) \
+    || fail "could not read DRYCC_REGISTRY_CONFIG from the registry pod"
+  [ -n "$config" ] || fail "DRYCC_REGISTRY_CONFIG is empty in the registry pod"
+  pod_path=$(registry_pod_exec printenv PATH) || pod_path=
+  log "run real garbage collection in the registry pod (config: $config)"
+  registry_pod_exec env \
+    "PATH=/opt/drycc/rclone/bin:${pod_path:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}" \
+    /bin/start-registry garbage-collect "$config" --delete-untagged \
+    || fail "registry garbage-collect failed"
+}
+
+# verify_gc_cronjob: assert the daily GC CronJob exists and its pod template
+# carries the documented dry-run GC command, then run a one-off job from it
+# and wait for completion. The CronJob template references the
+# drycc-controller ServiceAccount (owned by the controller chart in a full
+# Workflow install); in this registry-only namespace it is absent, so ensure
+# it before the job run. The job is always deleted afterwards.
+verify_gc_cronjob() {
+  local cronjob=drycc-registry-cronjob-daily wait_status=0 cronjob_yaml token
+  log "assert the daily GC CronJob $cronjob exists in $REGISTRY_NAMESPACE"
+  kubectl -n "$REGISTRY_NAMESPACE" get cronjob "$cronjob" > /dev/null \
+    || fail "CronJob $cronjob not found in $REGISTRY_NAMESPACE"
+  log "assert the CronJob template runs garbage-collect --dry-run --delete-untagged"
+  cronjob_yaml=$(kubectl -n "$REGISTRY_NAMESPACE" get cronjob "$cronjob" -o yaml) \
+    || fail "could not read the CronJob $cronjob template"
+  # kubectl's YAML re-marshaling can fold the multi-line GC script across
+  # output lines, so match the individual command/flag tokens rather than one
+  # contiguous string: YAML folding breaks only at spaces, never within a
+  # token. Capture the YAML first so a kubectl failure is never masked by a
+  # succeeding parser (no dependence on the caller's pipefail).
+  for token in garbage-collect --dry-run --delete-untagged; do
+    printf '%s' "$cronjob_yaml" | grep -Fq -e "$token" \
+      || fail "CronJob $cronjob template lacks the documented GC token: $token"
+  done
+
+  kubectl -n "$REGISTRY_NAMESPACE" create serviceaccount drycc-controller \
+    --dry-run=client -o yaml | kubectl apply -f - \
+    || fail "could not ensure the drycc-controller ServiceAccount for the GC job"
+  log "create a one-off job from $cronjob and wait for it to complete"
+  kubectl -n "$REGISTRY_NAMESPACE" create job --from=cronjob/"$cronjob" registry-e2e-gc-check \
+    || fail "could not create the GC check job from $cronjob"
+  kubectl -n "$REGISTRY_NAMESPACE" wait --for=condition=complete \
+    job/registry-e2e-gc-check --timeout=300s || wait_status=$?
+  # Always delete the one-off job, then fail if it never completed.
+  kubectl -n "$REGISTRY_NAMESPACE" delete job registry-e2e-gc-check \
+    --ignore-not-found > /dev/null 2>&1 || true
+  [ "$wait_status" -eq 0 ] || fail "the GC check job from $cronjob did not complete"
+  log "the GC check job from $cronjob completed and was deleted"
 }
 
 # Rootless podman needs cgroup v2 (with user delegation) for kind nodes;

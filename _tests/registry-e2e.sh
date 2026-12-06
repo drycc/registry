@@ -15,6 +15,9 @@
 #   E2E_TEST_IMAGE         pinned image pushed/pulled by push-pull and
 #                          persistence (default: hashicorp/http-echo:0.2.3,
 #                          the Gateway E2E image)
+#   E2E_TEST_IMAGE_V2      second, distinct image pushed by delete-gc as
+#                          e2e:v2 (default: library/alpine:3.20; no shared
+#                          layers with E2E_TEST_IMAGE)
 #   VERSION                registry image tag built and installed
 #                          (default: e2e-<git short sha>-<epoch>)
 #   CODENAME               base image codename for make podman-build
@@ -59,8 +62,12 @@ export PATH="$E2E_TMP/bin:$PATH"
 # pulls the image back and compares manifest digests. `persistence`
 # replaces the registry pod and proves the pushed image survives: the
 # stored object listing is unchanged and the pull-back digest still
-# matches.
-CORE_SCENARIOS=(install auth push-pull persistence)
+# matches. `delete-gc` pushes two distinct images, deletes the first
+# manifest by digest, runs the real garbage collection, and asserts the
+# deleted image's unique config blob is removed from RustFS while the
+# retained image's blob survives and still pulls; it also runs a one-off
+# job from the daily GC CronJob.
+CORE_SCENARIOS=(install auth push-pull persistence delete-gc)
 EXTENDED_SCENARIOS=()
 
 scenario_install() {
@@ -181,6 +188,59 @@ scenario_persistence() {
   log "stored object listing unchanged across the pod replacement"
 
   pull_test_image
+}
+
+# scenario_delete_gc: push two distinct images (echo as e2e:v1, alpine as
+# e2e:v2), delete the v1 manifest by digest, run the real garbage collection,
+# and prove the unreferenced v1 config blob is removed from RustFS while the
+# referenced v2 config blob survives and v2 still pulls with an unchanged
+# digest. Then assert the daily GC CronJob and run a one-off job from it.
+# Self-contained: it pushes both images, so E2E_ONLY=delete-gc works on a
+# reused (already-installed) cluster. Credentials are never printed.
+scenario_delete_gc() {
+  registry_credentials
+  restart_port_forward
+  push_test_image
+  push_test_image_v2
+
+  local v1_config v2_config v1_blob v2_blob status
+  v1_config=$(registry_manifest_config_digest "$E2E_TEST_REPO" "$REGISTRY_PUSHED_DIGEST") \
+    || fail "could not read the v1 manifest config digest"
+  v2_config=$(registry_manifest_config_digest "$E2E_TEST_REPO" "$REGISTRY_PUSHED_DIGEST_V2") \
+    || fail "could not read the v2 manifest config digest"
+  # The GC assertion is only concrete when the two images' config blobs differ.
+  [ "$v1_config" != "$v2_config" ] \
+    || fail "the two test images share a config blob ($v1_config); the GC assertion would be ambiguous"
+  v1_blob=$(registry_blob_path "$v1_config")
+  v2_blob=$(registry_blob_path "$v2_config")
+
+  log "assert both config blobs exist in storage before the delete"
+  registry_path_exists "$v1_blob" || fail "v1 config blob absent before GC: $v1_blob"
+  registry_path_exists "$v2_blob" || fail "v2 config blob absent before GC: $v2_blob"
+
+  log "DELETE the v1 manifest by digest ($REGISTRY_PUSHED_DIGEST)"
+  registry_delete_manifest "$E2E_TEST_REPO" "$REGISTRY_PUSHED_DIGEST" \
+    || fail "DELETE of the v1 manifest did not return 202"
+
+  log "assert v1 is gone from the tags list and its manifest answers 404"
+  registry_tag_absent "$E2E_TEST_REPO" "$E2E_TEST_TAG" \
+    || fail "tags list for $E2E_TEST_REPO still contains $E2E_TEST_TAG after the delete"
+  status=$(registry_manifest_status "$E2E_TEST_REPO" "$REGISTRY_PUSHED_DIGEST") \
+    || fail "could not GET the deleted v1 manifest"
+  [ "$status" = "404" ] || fail "deleted v1 manifest: expected HTTP 404, got $status"
+
+  run_real_gc
+
+  log "assert the v1 config blob is gone and the v2 config blob remains after GC"
+  registry_path_absent "$v1_blob" \
+    || fail "v1 config blob still present (or storage unreadable) after GC: $v1_blob"
+  registry_path_exists "$v2_blob" \
+    || fail "v2 config blob missing after GC: $v2_blob"
+
+  log "assert v2 still pulls with the unchanged digest"
+  pull_test_image_v2
+
+  verify_gc_cronjob
 }
 
 selected_scenarios() {

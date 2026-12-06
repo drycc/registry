@@ -10,12 +10,16 @@ shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `registry_unauthenticated_401`, `registry_credentials`,
 `port_forward_registry`, `stop_port_forward`, `restart_port_forward`,
 `assert_v2_status`, `push_test_image`, `pull_test_image`,
-`registry_catalog_has`, `registry_tag_has`, `registry_path_exists`, and
-`registry_path_listing`), mirroring the Passport/Gateway harness
+`registry_catalog_has`, `registry_tag_has`, `registry_path_exists`,
+`registry_path_listing`, `push_test_image_v2`, `pull_test_image_v2`,
+`registry_blob_path`, `registry_path_absent`,
+`registry_manifest_config_digest`, `registry_manifest_status`,
+`registry_delete_manifest`, `registry_tag_absent`, `run_real_gc`, and
+`verify_gc_cronjob`), mirroring the Passport/Gateway harness
 conventions.
 
-The core scenario registry holds `install`, `auth`, `push-pull`, and
-`persistence`.
+The core scenario registry holds `install`, `auth`, `push-pull`,
+`persistence`, and `delete-gc`.
 
 `install`: build and preload the images,
 install the RustFS storage fixture and the registry chart in its default
@@ -100,10 +104,64 @@ the listing is unchanged and the image pulls back with the same manifest
 digest. When run alone on a reused cluster (`E2E_ONLY=persistence`) it
 pushes the test image first if this process has no recorded digest.
 
-`push-pull` and `persistence` run after `auth` in the core profile and
-depend on the chart being installed; `E2E_ONLY=push-pull` /
-`E2E_ONLY=persistence` therefore require an already-installed (reused)
-cluster.
+`delete-gc`: verify manifest deletion and real garbage collection with two
+**distinct** images (not two tags of one image), so the GC assertion is
+concrete. It pushes the echo image as `e2e:v1` (`push_test_image`) and a
+pinned small alpine (`E2E_TEST_IMAGE_V2`, default
+`docker.io/library/alpine:3.20`, no shared layers with the echo image) as
+`e2e:v2` (`push_test_image_v2`), each recording its pushed manifest digest
+via `podman push --digestfile`. It then reads each stored manifest's config
+blob digest (`registry_manifest_config_digest`, `.config.digest` parsed as
+JSON) and asserts the two differ, so each config blob is a unique GC target.
+The blob's storage object path is
+`registry/docker/registry/v2/blobs/sha256/<first2>/<full-hex>/data`
+(`registry_blob_path`); both must exist before the delete
+(`registry_path_exists`). The scenario then:
+
+- DELETEs the `v1` manifest by digest through the forward
+  (`registry_delete_manifest`, `curl -X DELETE` with the registry-secret
+  credentials and an OCI+Docker manifest `Accept` header; accepts only
+  **202**), and asserts `v1` is gone from the tags list
+  (`registry_tag_absent`, exact JSON non-membership) and its manifest
+  answers **404** (`registry_manifest_status`);
+- runs the **real** garbage collection in the pod (`run_real_gc`):
+  `kubectl exec deploy/drycc-registry -- env PATH=/opt/drycc/rclone/bin:$PATH
+  /bin/start-registry garbage-collect $DRYCC_REGISTRY_CONFIG
+  --delete-untagged`. The config path is read from the pod env
+  (`printenv DRYCC_REGISTRY_CONFIG`). Going through `start-registry`
+  (main.go) is required: it translates the `DRYCC_STORAGE_*` env into the S3
+  driver env so the GC targets the RustFS bucket, not the filesystem config.
+  `start-registry` re-runs `init-registry`, which calls `rclone`/`htpasswd`
+  by name; `kubectl exec` sees the image ENV PATH (not the install-stack
+  entrypoint PATH), so the rclone bin dir is prepended to the pod PATH for
+  this invocation. The GC rewrites storage and must exit 0;
+- asserts the `v1` config blob is **gone** (`registry_path_absent` — rclone
+  must succeed AND list nothing, so a storage outage is never mistaken for a
+  successful GC) while the `v2` config blob **remains**
+  (`registry_path_exists`), and that `v2` still pulls with an unchanged
+  digest (`pull_test_image_v2`);
+- asserts the daily CronJob `drycc-registry-cronjob-daily` exists and its
+  template carries the documented
+  `garbage-collect ${DRYCC_REGISTRY_CONFIG} --dry-run --delete-untagged`
+  command. The check captures `kubectl get cronjob -o yaml` and matches the
+  individual `garbage-collect` / `--dry-run` / `--delete-untagged` tokens
+  rather than one contiguous string: kubectl's YAML re-marshaling can fold the
+  multi-line GC script across output lines (folding breaks only at spaces,
+  never within a token), and capturing first keeps a kubectl failure from being
+  masked under `pipefail`. It then runs a one-off job from it
+  (`kubectl create job --from=cronjob/drycc-registry-cronjob-daily
+  registry-e2e-gc-check`), waits for completion, and deletes the job
+  (`verify_gc_cronjob`). The CronJob template references the
+  `drycc-controller` ServiceAccount (owned by the controller chart in a full
+  Workflow install); in this registry-only namespace it is absent, so the
+  harness ensures it before the job run. The job is always deleted, even if
+  the wait fails.
+
+`push-pull`, `persistence`, and `delete-gc` run after `auth` in the core
+profile and depend on the chart being installed; `E2E_ONLY=push-pull` /
+`E2E_ONLY=persistence` / `E2E_ONLY=delete-gc` therefore require an
+already-installed (reused) cluster. `delete-gc` pushes both images itself,
+so it is self-contained on a reused cluster.
 
 ### Build, preload, and chart install
 
@@ -213,6 +271,7 @@ _tests/registry-e2e.sh --only install
 _tests/registry-e2e.sh --only auth         # needs an installed (reused) cluster
 _tests/registry-e2e.sh --only push-pull    # needs an installed (reused) cluster
 _tests/registry-e2e.sh --only persistence # needs an installed (reused) cluster
+_tests/registry-e2e.sh --only delete-gc   # needs an installed (reused) cluster
 ```
 
 Environment:
@@ -225,9 +284,14 @@ Environment:
 - `RUSTFS_IMAGE` — RustFS fixture image preloaded into kind (default: the
   digest-pinned `docker.io/rustfs/rustfs:1.0.7` above). A tag-only override
   uses the exists-or-pull preload path.
-- `E2E_TEST_IMAGE` — image pushed/pulled by `push-pull` and `persistence`
-  (default: the tag-pinned `docker.io/hashicorp/http-echo:0.2.3`, the
-  Gateway E2E image; pulled on the host, never in-cluster).
+- `E2E_TEST_IMAGE` — image pushed/pulled by `push-pull` and `persistence`,
+  and pushed as `e2e:v1` by `delete-gc` (default: the tag-pinned
+  `docker.io/hashicorp/http-echo:0.2.3`, the Gateway E2E image; pulled on the
+  host, never in-cluster).
+- `E2E_TEST_IMAGE_V2` — second, distinct image pushed as `e2e:v2` by
+  `delete-gc` (default: the tag-pinned `docker.io/library/alpine:3.20`; no
+  shared layers with `E2E_TEST_IMAGE`, so each config blob is a unique GC
+  target).
 - `VERSION` — registry image tag built and installed (default:
   `e2e-<git short sha>-<epoch>`, unique per run).
 - `CODENAME` — base image codename passed to `make podman-build`
@@ -285,6 +349,21 @@ credential; `registry_path_exists` requires a non-empty listing via
 rclone's absolute path; `registry_path_listing` lists recursively and
 sorts; static checks wire the scenarios to the pod replacement by app
 label, the Ready re-wait, and the forward restart),
+the delete/GC helpers (`push_test_image_v2`/`pull_test_image_v2` push/pull
+the distinct alpine image as `e2e:v2`; `registry_blob_path` formats the blob
+data object path; `registry_path_absent` requires an empty listing and a
+succeeding rclone; `registry_manifest_config_digest` parses `.config.digest`;
+`registry_manifest_status` prints the HTTP code; `registry_delete_manifest`
+accepts only 202; `registry_tag_absent` matches exact non-membership — none
+leak the credential or treat a curl/rclone error as success; `run_real_gc`
+execs `start-registry garbage-collect --delete-untagged` with the pod config
+and a rclone-augmented PATH and fails on a GC error or empty config;
+`verify_gc_cronjob` asserts the daily CronJob and its
+`--dry-run --delete-untagged` template, ensures the `drycc-controller`
+ServiceAccount, runs a one-off job, waits for completion, and always deletes
+the job; a static check wires the `delete-gc` scenario to the two pushes, the
+v1 delete, the real GC, the blob assertions, the v2 pull-back, and the
+CronJob check),
 static checks on `rustfs.yaml` (Service/Secret wiring, image
 pin, readiness probe, emptyDir, no bucket pre-creation) and `values.yaml`
 (default on-cluster storage mode, fixed credentials), and the
