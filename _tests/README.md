@@ -159,11 +159,10 @@ The blob's storage object path is
   masked under `pipefail`. It then runs a one-off job from it
   (`kubectl create job --from=cronjob/drycc-registry-cronjob-daily
   registry-e2e-gc-check`), waits for completion, and deletes the job
-  (`verify_gc_cronjob`). The CronJob template references the
-  `drycc-controller` ServiceAccount (owned by the controller chart in a full
-  Workflow install); in this registry-only namespace it is absent, so the
-  harness ensures it before the job run. The job is always deleted, even if
-  the wait fails.
+  (`verify_gc_cronjob`). The CronJob and registry Deployment both use the
+  chart-owned `drycc-registry` ServiceAccount; the harness asserts that account
+  exists before the job run rather than scaffolding an account owned by another
+  component. The job is always deleted, even if the wait fails.
 
 `push-pull`, `persistence`, and `delete-gc` run after `auth` in the core
 profile and depend on the chart being installed; `E2E_ONLY=push-pull` /
@@ -408,6 +407,19 @@ clusters`) and removes only a kubeconfig the harness created under
 Scenario names use hyphens in `E2E_ONLY` and on the command line; the
 orchestrator maps them to `scenario_<underscored>` functions.
 
+### Rendered chart regression tests
+
+```bash
+make test-chart
+# or: bash _tests/test_chart.sh
+```
+
+Requires Helm and Python 3, downloads the chart's `common` dependency, and
+renders the chart without contacting a Kubernetes cluster. The regression test
+asserts that the unconditional GC CronJob uses `drycc-registry` and that the
+same rendering creates that ServiceAccount. Neither resource has an
+enable/create switch, so there is no disabled rendering to exercise.
+
 ### Harness unit tests
 
 ```bash
@@ -463,11 +475,11 @@ leak the credential or treat a curl/rclone error as success; `run_real_gc`
 execs `start-registry garbage-collect --delete-untagged` with the pod config
 and a rclone-augmented PATH and fails on a GC error or empty config;
 `verify_gc_cronjob` asserts the daily CronJob and its
-`--dry-run --delete-untagged` template, ensures the `drycc-controller`
-ServiceAccount, runs a one-off job, waits for completion, and always deletes
-the job; a static check wires the `delete-gc` scenario to the two pushes, the
-v1 delete, the real GC, the blob assertions, the v2 pull-back, and the
-CronJob check),
+`--dry-run --delete-untagged` template, asserts the chart-owned
+`drycc-registry` ServiceAccount exists, runs a one-off job, waits for
+completion, and always deletes the job; a static check wires the `delete-gc`
+scenario to the two pushes, the v1 delete, the real GC, the blob assertions,
+the v2 pull-back, and the CronJob check),
 static checks on `rustfs.yaml` (Service/Secret wiring, image
 pin, readiness probe, emptyDir, no bucket pre-creation) and `values.yaml`
 (default on-cluster storage mode, fixed credentials), the extended helpers

@@ -79,12 +79,12 @@
 #     error as success. run_real_gc execs start-registry garbage-collect
 #     --delete-untagged with the pod config and a rclone-augmented PATH, and
 #     fails on a GC error or empty config. verify_gc_cronjob asserts the daily
-#     CronJob and its --dry-run --delete-untagged template, ensures the
-#     drycc-controller ServiceAccount, runs a one-off job, waits for
-#     completion, and always deletes the job (even when the wait fails). The
-#     delete-gc scenario wires the two pushes, the v1 delete, the real GC,
-#     the v1-blob-gone/v2-blob-present assertions, the v2 pull-back, and the
-#     CronJob check.
+#     CronJob and its --dry-run --delete-untagged template, asserts the
+#     chart-owned drycc-registry ServiceAccount exists, runs a one-off job,
+#     waits for completion, and always deletes the job (even when the wait
+#     fails). The delete-gc scenario wires the two pushes, the v1 delete, the
+#     real GC, the v1-blob-gone/v2-blob-present assertions, the v2 pull-back,
+#     and the CronJob check.
 #   - the extended helpers: ensure_base_install reuses an existing release and
 #     otherwise runs the full install; upgrade_chart upgrades (never --install)
 #     with VERSION or a tag derived from the live Deployment; replace_registry_pod
@@ -1644,9 +1644,8 @@ if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "cronjob" ]; then
   esac
   exit "\${FAKE_CRONJOB_GET_STATUS:-0}"
 fi
-if [ "\$1" = "-n" ] && [ "\$3" = "create" ] && [ "\$4" = "serviceaccount" ]; then
-  printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n' "\$5"
-  exit 0
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "serviceaccount" ]; then
+  exit "\${FAKE_SERVICEACCOUNT_GET_STATUS:-0}"
 fi
 if [ "\$1" = "-n" ] && [ "\$3" = "create" ] && [ "\$4" = "job" ]; then
   exit "\${FAKE_JOB_CREATE_STATUS:-0}"
@@ -1880,7 +1879,8 @@ verify_gc_cronjob_asserts_template_runs_and_deletes_job() {
     verify_gc_cronjob
   ) > /dev/null 2>&1 || return 1
   grep -q 'get cronjob drycc-registry-cronjob-daily' "$dir/kubectl.log" || return 1
-  grep -q 'create serviceaccount drycc-controller' "$dir/kubectl.log" || return 1
+  grep -q 'get serviceaccount drycc-registry' "$dir/kubectl.log" || return 1
+  ! grep -q 'create serviceaccount' "$dir/kubectl.log" || return 1
   grep -q 'create job --from=cronjob/drycc-registry-cronjob-daily registry-e2e-gc-check' "$dir/kubectl.log" || return 1
   grep -q 'wait --for=condition=complete job/registry-e2e-gc-check --timeout=300s' "$dir/kubectl.log" || return 1
   grep -q 'delete job registry-e2e-gc-check' "$dir/kubectl.log" || return 1
@@ -1905,6 +1905,12 @@ verify_gc_cronjob_fails_on_missing_cronjob_or_args() {
   (
     export PATH="$dir"
     export FAKE_CRONJOB_YAML='start-registry garbage-collect ${DRYCC_REGISTRY_CONFIG} --dry-run'
+    verify_gc_cronjob
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_CRONJOB_YAML='start-registry garbage-collect ${DRYCC_REGISTRY_CONFIG} --dry-run --delete-untagged'
+    export FAKE_SERVICEACCOUNT_GET_STATUS=1
     verify_gc_cronjob
   ) > /dev/null 2>&1 && return 1
   return 0
@@ -1984,7 +1990,7 @@ check "run_real_gc fails loudly on a GC error or an empty config" \
   run_real_gc_fails_on_gc_error_or_empty_config
 check "verify_gc_cronjob asserts the template, runs the job, and deletes it" \
   verify_gc_cronjob_asserts_template_runs_and_deletes_job
-check "verify_gc_cronjob fails on a missing CronJob or missing GC args" \
+check "verify_gc_cronjob fails on a missing CronJob, GC args, or ServiceAccount" \
   verify_gc_cronjob_fails_on_missing_cronjob_or_args
 check "verify_gc_cronjob matches a folded multi-line GC script (token-level)" \
   verify_gc_cronjob_matches_folded_gc_script
@@ -2049,8 +2055,8 @@ if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "cronjob" ]; then
   case "\$*" in *"-o yaml"*) printf '%s' "\${FAKE_CRONJOB_YAML:-}" ;; esac
   exit "\${FAKE_CRONJOB_GET_STATUS:-0}"
 fi
-if [ "\$1" = "-n" ] && [ "\$3" = "create" ] && [ "\$4" = "serviceaccount" ]; then
-  printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n' "\$5"; exit 0
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "serviceaccount" ]; then
+  exit "\${FAKE_SERVICEACCOUNT_GET_STATUS:-0}"
 fi
 if [ "\$1" = "-n" ] && [ "\$3" = "create" ] && [ "\$4" = "job" ]; then exit "\${FAKE_JOB_CREATE_STATUS:-0}"; fi
 if [ "\$1" = "-n" ] && [ "\$3" = "wait" ]; then exit "\${FAKE_JOB_WAIT_STATUS:-0}"; fi

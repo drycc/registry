@@ -49,6 +49,9 @@ test: check-podman podman-build test-style
 test-style:
 	${DEV_ENV_CMD} shellcheck $(SHELL_SCRIPTS)
 
+test-chart: _tests/test_chart.sh
+	_tests/test_chart.sh
+
 test-e2e: _tests/registry-e2e.sh _tests/e2e_lib.sh
 	PROFILE=core _tests/registry-e2e.sh
 
@@ -58,4 +61,4 @@ test-e2e-extended: _tests/registry-e2e.sh _tests/e2e_lib.sh
 deploy: check-kubectl podman-build podman-push
 	kubectl --namespace=drycc patch deployment drycc-$(SHORT_NAME) --type='json' -p='[{"op": "replace", "path": "/spec/template/spec/containers/0/image", "value":"$(IMAGE)"}]'
 
-.PHONY: all build build-binary podman-build test test-style test-e2e test-e2e-extended deploy
+.PHONY: all build build-binary podman-build test test-style test-chart test-e2e test-e2e-extended deploy

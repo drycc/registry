@@ -902,11 +902,9 @@ run_real_gc() {
 }
 
 # verify_gc_cronjob: assert the daily GC CronJob exists and its pod template
-# carries the documented dry-run GC command, then run a one-off job from it
-# and wait for completion. The CronJob template references the
-# drycc-controller ServiceAccount (owned by the controller chart in a full
-# Workflow install); in this registry-only namespace it is absent, so ensure
-# it before the job run. The job is always deleted afterwards.
+# carries the documented dry-run GC command, assert the chart-owned registry
+# ServiceAccount exists, then run a one-off job from it and wait for completion.
+# The job is always deleted afterwards.
 verify_gc_cronjob() {
   local cronjob=drycc-registry-cronjob-daily wait_status=0 cronjob_yaml token
   log "assert the daily GC CronJob $cronjob exists in $REGISTRY_NAMESPACE"
@@ -925,9 +923,8 @@ verify_gc_cronjob() {
       || fail "CronJob $cronjob template lacks the documented GC token: $token"
   done
 
-  kubectl -n "$REGISTRY_NAMESPACE" create serviceaccount drycc-controller \
-    --dry-run=client -o yaml | kubectl apply -f - \
-    || fail "could not ensure the drycc-controller ServiceAccount for the GC job"
+  kubectl -n "$REGISTRY_NAMESPACE" get serviceaccount drycc-registry > /dev/null \
+    || fail "the chart-owned drycc-registry ServiceAccount is missing for the GC job"
   log "create a one-off job from $cronjob and wait for it to complete"
   kubectl -n "$REGISTRY_NAMESPACE" create job --from=cronjob/"$cronjob" registry-e2e-gc-check \
     || fail "could not create the GC check job from $cronjob"

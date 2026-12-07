@@ -170,10 +170,9 @@ delete-gc`
      and assert the `v1` config blob is removed from RustFS while the `v2`
      config blob remains and `v2` still pulls with an unchanged digest.
    - Assert the daily CronJob exists with its documented
-     `--dry-run --delete-untagged` template, then run a one-off job via
-     `kubectl create job --from=...` and wait for completion (the
-     `drycc-controller` ServiceAccount it references is scaffolded first;
-     see §10).
+     `--dry-run --delete-untagged` template and the chart-owned
+     `drycc-registry` ServiceAccount exists, then run a one-off job via
+     `kubectl create job --from=...` and wait for completion (see §10).
 
 **Extended profile (main/tag/cron)** — appends `redirect` and `proxy` after
 the core list; both are self-contained on a fresh cluster
@@ -273,14 +272,11 @@ These are my calls, open to correction:
 
 Observations recorded during implementation:
 
-- **`drycc-controller` ServiceAccount scaffolding.** The daily GC CronJob
-  template references the `drycc-controller` ServiceAccount, which the
-  controller chart owns in a full Workflow install. In the registry-only
-  E2E namespace it is absent, so `verify_gc_cronjob` ensures it
-  (`kubectl create serviceaccount drycc-controller --dry-run=client -o yaml
-  | kubectl apply -f -`) before running the one-off job from the CronJob.
-  This is harness scaffolding for the disposable cluster, not a chart or
-  product change.
+- **Chart-owned GC ServiceAccount.** The daily GC CronJob and registry
+  Deployment use the `drycc-registry` ServiceAccount rendered unconditionally
+  by this chart. `verify_gc_cronjob` asserts that account exists before running
+  the one-off job; the harness does not scaffold an account owned by another
+  component.
 - **CronJob `--dry-run` product observation.** The daily CronJob runs
   `garbage-collect ${DRYCC_REGISTRY_CONFIG} --dry-run --delete-untagged`, so
   scheduled GC only reports what it would reclaim and never deletes

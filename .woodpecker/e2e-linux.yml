@@ -12,6 +12,7 @@ steps:
 - name: e2e-smoke
   image: bash
   commands:
+  - make test-chart
   - PROFILE=core _tests/registry-e2e.sh
   when:
     event:
