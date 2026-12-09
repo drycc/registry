@@ -66,12 +66,25 @@ REGISTRY_NAMESPACE=drycc-registry
 # digest-pinned reference (content verification) and re-tags before saving.
 RUSTFS_IMAGE=${RUSTFS_IMAGE:-docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c}
 
-# Image references the chart renders with its default values
-# (imageRegistry: registry.drycc.cc, imageOrg: drycc): the built registry
-# image and the python-dev init-container image. install_chart does not
-# override imageRegistry/imageOrg, so the preloaded references must match.
-REGISTRY_IMAGE_REPO=registry.drycc.cc/drycc/registry
-PYTHON_DEV_IMAGE=registry.drycc.cc/drycc/python-dev:latest
+# require_dev_registry: DEV_REGISTRY comes from the Woodpecker dev_registry
+# secret and has no harness default. It is the build source: the built image
+# tag, the preloaded python-dev init-container image, and the chart's
+# imageRegistry, so preloaded images always match the rendered pods.
+require_dev_registry() {
+  : "${DEV_REGISTRY:?DEV_REGISTRY must be set by Woodpecker; no default is allowed}"
+}
+
+# require_e2e_env: guard the Woodpecker-injected build variables and derive
+# the image references the chart renders once install_chart/upgrade_chart
+# pass imageRegistry=$DEV_REGISTRY (imageOrg: drycc): the built registry
+# image and the python-dev init-container image. The preloaded references
+# must match what the chart renders.
+require_e2e_env() {
+  require_dev_registry
+  : "${CODENAME:?CODENAME must be set by Woodpecker; no default is allowed}"
+  REGISTRY_IMAGE_REPO=$DEV_REGISTRY/drycc/registry
+  PYTHON_DEV_IMAGE=$DEV_REGISTRY/drycc/python-dev:latest
+}
 
 # ------------------------------------------------------- install helpers
 
@@ -159,14 +172,16 @@ assert_preloaded_images() {
 # this run's kind cluster. VERSION defaults to e2e-<git short sha>-<epoch>
 # (unique per run, traceable to the commit) and is exported for
 # install_chart's --set imageTag. CODENAME selects the base image tag the
-# Dockerfile builds from (the CI build secret's current value is trixie).
+# Dockerfile builds from; DEV_REGISTRY supplies the image repository and the
+# registry the base image is pulled from.
 build_and_load() {
   require_cmd make git
+  require_e2e_env
   VERSION=${VERSION:-e2e-$(git -C "$REPO_ROOT" rev-parse --short HEAD)-$(date +%s)}
   export VERSION
   log "build registry image $REGISTRY_IMAGE_REPO:$VERSION"
   make -C "$REPO_ROOT" podman-build \
-    DRYCC_REGISTRY=registry.drycc.cc VERSION="$VERSION" CODENAME="${CODENAME:-trixie}"
+    DRYCC_REGISTRY="$DEV_REGISTRY" VERSION="$VERSION" CODENAME="$CODENAME"
   kind_load_image "$REGISTRY_IMAGE_REPO:$VERSION"
   kind_load_image "$PYTHON_DEV_IMAGE"
   kind_load_image "$RUSTFS_IMAGE"
@@ -180,12 +195,14 @@ build_and_load() {
 # into kind, so the pull policy must be IfNotPresent, never Always.
 install_chart() {
   local tag=${VERSION:?VERSION is not set; build_and_load must run first}
+  require_dev_registry
   log "helm dependency build charts/registry (common from oci://registry.drycc.cc)"
   helm dependency build "$REPO_ROOT/charts/registry"
   log "install registry chart into $REGISTRY_NAMESPACE with imageTag=$tag"
   helm upgrade --install registry "$REPO_ROOT/charts/registry" \
     -n "$REGISTRY_NAMESPACE" --create-namespace \
     -f "$REPO_ROOT/_tests/values.yaml" \
+    --set imageRegistry="$DEV_REGISTRY" \
     --set imageTag="$tag" \
     --set imagePullPolicy=IfNotPresent
 }
@@ -226,12 +243,14 @@ upgrade_chart() {
     tag=${image##*:}
   fi
   [ -n "$tag" ] || fail "could not determine an imageTag for the chart upgrade"
+  require_dev_registry
   log "helm dependency build charts/registry (common from oci://registry.drycc.cc)"
   helm dependency build "$REPO_ROOT/charts/registry"
   log "helm upgrade registry with $(basename "$values") (imageTag=$tag)"
   helm upgrade registry "$REPO_ROOT/charts/registry" \
     -n "$REGISTRY_NAMESPACE" \
     -f "$values" \
+    --set imageRegistry="$DEV_REGISTRY" \
     --set imageTag="$tag" \
     --set imagePullPolicy=IfNotPresent
 }

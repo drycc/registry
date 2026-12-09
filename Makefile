@@ -36,7 +36,7 @@ build: check-podman
 # For cases where we're building from local
 # We also alter the RC file to set the image name.
 podman-build: check-podman
-	podman build --build-arg CODENAME=${CODENAME} -t ${IMAGE} --build-arg LDFLAGS=${LDFLAGS} .
+	podman build --build-arg CODENAME=${CODENAME} --build-arg DEV_REGISTRY=${DEV_REGISTRY} -t ${IMAGE} --build-arg LDFLAGS=${LDFLAGS} .
 	podman tag ${IMAGE} ${MUTABLE_IMAGE}
 
 build-binary:

@@ -21,7 +21,11 @@
 #   VERSION                registry image tag built and installed
 #                          (default: e2e-<git short sha>-<epoch>)
 #   CODENAME               base image codename for make podman-build
-#                          (default: trixie)
+#                          (required; Woodpecker injects it; no default)
+#   DEV_REGISTRY           registry for the built image, the preloaded
+#                          python-dev init image, and the chart's
+#                          imageRegistry (required; Woodpecker injects
+#                          it; no default)
 #
 # Scenario names use hyphens everywhere the user sees them; they map to
 # scenario_<underscored> shell functions below.

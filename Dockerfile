@@ -1,6 +1,7 @@
 ARG CODENAME
+ARG DEV_REGISTRY
 
-FROM registry.drycc.cc/drycc/go-dev:latest AS build
+FROM ${DEV_REGISTRY}/drycc/go-dev:latest AS build
 ARG LDFLAGS
 ADD . /workspace
 RUN export GO111MODULE=on \
@@ -8,7 +9,7 @@ RUN export GO111MODULE=on \
   && CGO_ENABLED=0 init-stack go build -ldflags "${LDFLAGS}" -o /bin/start-registry main.go
 
 
-FROM registry.drycc.cc/drycc/base:${CODENAME}
+FROM ${DEV_REGISTRY}/drycc/base:${CODENAME}
 
 ARG DRYCC_UID=1001 \
   DRYCC_GID=1001 \

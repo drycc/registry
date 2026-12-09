@@ -32,14 +32,17 @@
 #   - values.yaml keeps the chart's default on-cluster storage mode (no
 #     storage overrides) and fixes the registry credentials and redirect.
 #   - build_and_load builds via `make podman-build` with a unique per-run
-#     VERSION (git short sha + epoch by default, overridable), preloads the
+#     VERSION (git short sha + epoch by default, overridable), the
+#     Woodpecker-injected DEV_REGISTRY and CODENAME (both required, no
+#     defaults; the failure is loud when either is unset), preloads the
 #     built registry image, python-dev:latest, and the digest-pinned RustFS
 #     image, and asserts every repository:tag with crictl images inside the
 #     owned control-plane container; a missing image fails the run.
 #   - install_chart runs `helm dependency build` before `helm upgrade
-#     --install` with the fixed namespace, _tests/values.yaml, the built
-#     imageTag, and imagePullPolicy=IfNotPresent (never Always, no storage
-#     overrides); it fails loudly when VERSION is unset.
+#     --install` with the fixed namespace, _tests/values.yaml, the injected
+#     DEV_REGISTRY as imageRegistry, the built imageTag, and
+#     imagePullPolicy=IfNotPresent (never Always, no storage overrides); it
+#     fails loudly when VERSION is unset.
 #   - wait_registry_ready bounds the Deployment rollout wait;
 #     registry_pod_exec execs into deploy/drycc-registry in the fixed
 #     namespace; registry_unauthenticated_401 accepts only a 401 with the
@@ -160,6 +163,11 @@ fi
 
 # shellcheck source=/dev/null
 source "$LIB"
+
+# Test fixtures only: the harness itself requires Woodpecker to inject
+# DEV_REGISTRY and CODENAME and has no defaults for either.
+export DEV_REGISTRY=registry.drycc.cc
+export CODENAME=trixie
 
 # ---------------------------------------------------------------- require_cmd
 
@@ -847,6 +855,60 @@ build_and_load_honors_codename_override() {
   grep -q 'CODENAME=bookworm$' "$dir/make.log"
 }
 
+build_and_load_fails_without_codename() {
+  local dir="$TEST_TMP/build-load-no-codename" out status
+  make_install_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export VERSION=e2e-unit-tag
+    export FAKE_CRICTL_IMAGES="$FAKE_CRICTL_ALL"
+    unset CODENAME
+    CLUSTER=drycc-registry-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    build_and_load 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'CODENAME must be set' || return 1
+  # No build may start without the injected codename.
+  [ ! -s "$dir/make.log" ]
+}
+
+build_and_load_fails_without_dev_registry() {
+  local dir="$TEST_TMP/build-load-no-dev-registry" out status
+  make_install_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export VERSION=e2e-unit-tag
+    export FAKE_CRICTL_IMAGES="$FAKE_CRICTL_ALL"
+    unset DEV_REGISTRY
+    CLUSTER=drycc-registry-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    build_and_load 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'DEV_REGISTRY must be set' || return 1
+  # No build may start without the injected registry.
+  [ ! -s "$dir/make.log" ]
+}
+
+install_chart_fails_without_dev_registry() {
+  local dir="$TEST_TMP/install-chart-no-dev-registry" out status
+  make_install_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export VERSION=e2e-unit-tag
+    unset DEV_REGISTRY
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_chart 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'DEV_REGISTRY must be set' || return 1
+  [ ! -s "$dir/helm.log" ]
+}
+
 build_and_load_fails_when_an_image_is_missing_from_crictl() {
   local dir="$TEST_TMP/build-load-missing" out status
   make_install_sandbox "$dir"
@@ -876,7 +938,7 @@ install_chart_builds_dependency_then_installs_with_preloaded_policy() {
   ) > /dev/null 2>&1 || return 1
   # The OCI common dependency is built before the install.
   [ "$(head -n 1 "$dir/helm.log")" = "helm dependency build $TEST_TMP/fake-repo/charts/registry" ] || return 1
-  grep -q "^helm upgrade --install registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry --create-namespace -f $TEST_TMP/fake-repo/_tests/values.yaml --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
+  grep -q "^helm upgrade --install registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry --create-namespace -f $TEST_TMP/fake-repo/_tests/values.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
   # Images are preloaded: never Always; the chart default storage mode
   # stays untouched (no storage overrides on the command line).
   ! grep -q 'imagePullPolicy=Always' "$dir/helm.log" || return 1
@@ -969,12 +1031,18 @@ check "build_and_load derives a git-sha+epoch VERSION when unset" \
   build_and_load_default_version_is_git_sha_plus_epoch
 check "build_and_load honors a CODENAME override" \
   build_and_load_honors_codename_override
+check "build_and_load fails loudly when CODENAME is unset" \
+  build_and_load_fails_without_codename
+check "build_and_load fails loudly when DEV_REGISTRY is unset" \
+  build_and_load_fails_without_dev_registry
 check "build_and_load fails when an image is missing from the node" \
   build_and_load_fails_when_an_image_is_missing_from_crictl
 check "install_chart builds the OCI dependency then installs with IfNotPresent" \
   install_chart_builds_dependency_then_installs_with_preloaded_policy
 check "install_chart fails loudly when VERSION is unset" \
   install_chart_fails_without_version
+check "install_chart fails loudly when DEV_REGISTRY is unset" \
+  install_chart_fails_without_dev_registry
 check "wait_registry_ready bounds the registry rollout wait" \
   wait_registry_ready_bounds_the_rollout_wait
 check "registry_pod_exec execs into deploy/drycc-registry in drycc-registry" \
@@ -2147,7 +2215,7 @@ upgrade_chart_upgrades_with_version_and_preloaded_policy() {
     upgrade_chart "$TEST_TMP/fake-repo/_tests/values-redirect.yaml"
   ) > /dev/null 2>&1 || return 1
   grep -q "^helm dependency build $TEST_TMP/fake-repo/charts/registry$" "$dir/helm.log" || return 1
-  grep -q "^helm upgrade registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry -f $TEST_TMP/fake-repo/_tests/values-redirect.yaml --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
+  grep -q "^helm upgrade registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry -f $TEST_TMP/fake-repo/_tests/values-redirect.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
   # An upgrade of an existing release, never a fresh --install.
   ! grep -q 'upgrade --install' "$dir/helm.log"
 }

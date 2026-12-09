@@ -268,12 +268,11 @@ nginx behavior. Through the proxy:
 
 `build_and_load` runs `make podman-build` with a unique per-run
 `VERSION=e2e-<git short sha>-<epoch>` (overridable via the environment) and
-`DRYCC_REGISTRY=registry.drycc.cc`, so the built image reference matches
-the chart's default `imageRegistry`/`imageOrg`. `CODENAME` (default
-`trixie`, the CI build secret's current value) selects the base image tag.
-It then preloads three images into the run's kind cluster via
-`kind_load_image`: the built `registry:$VERSION`, the
-`registry.drycc.cc/drycc/python-dev:latest` init-container image, and the
+`DRYCC_REGISTRY=$DEV_REGISTRY`, so the built image reference matches
+the `imageRegistry` passed to the chart. `CODENAME` (required; Woodpecker
+injects it) selects the base image tag. It then preloads three images into
+the run's kind cluster via `kind_load_image`: the built `registry:$VERSION`,
+the `$DEV_REGISTRY/drycc/python-dev:latest` init-container image, and the
 digest-pinned RustFS fixture image. Every `repository:tag` is asserted
 with `crictl images` inside the run's own control-plane container
 (`podman exec <cluster>-control-plane crictl images`), so no pod depends
@@ -288,6 +287,7 @@ the Controller/Passport convention), then:
 helm upgrade --install registry charts/registry \
   -n drycc-registry --create-namespace \
   -f _tests/values.yaml \
+  --set imageRegistry=$DEV_REGISTRY \
   --set imageTag=$VERSION --set imagePullPolicy=IfNotPresent
 ```
 
@@ -398,7 +398,10 @@ Environment:
 - `VERSION` — registry image tag built and installed (default:
   `e2e-<git short sha>-<epoch>`, unique per run).
 - `CODENAME` — base image codename passed to `make podman-build`
-  (default: `trixie`).
+  (required; Woodpecker injects it; no default).
+- `DEV_REGISTRY` — registry for the built image, the preloaded
+  `python-dev` init image, and the chart's `imageRegistry` (required;
+  Woodpecker injects it; no default).
 
 Each fresh run creates a unique `drycc-registry-e2e-<pid>-<epoch>` cluster.
 `cleanup` deletes only that cluster (never a blanket `kind delete
@@ -572,11 +575,13 @@ agent label:
 | `manifest.yml` | `type: exec` | `generate-manifest`, `publish-manifest` | `tag`, `push`, `cron` |
 | `chart.yaml` | `type: exec` | `generate-chart` (package and `helm push`) | `push`, `tag`, `cron` |
 
-The E2E steps run only `_tests/registry-e2e.sh` with `image: bash` and no
-`environment`: the harness needs no publish or registry credentials. It builds
-the image locally (`make podman-build` with the documented defaults, e.g.
-`CODENAME=trixie`) and every image it preloads into kind comes from the public
-upstream registries in its documented defaults.
+The E2E steps run only `_tests/registry-e2e.sh` with `image: bash` and an
+`environment` that injects only the build-source secrets `CODENAME` and
+`DEV_REGISTRY`: the harness needs no publish or registry credentials. It
+builds the image locally (`make podman-build` with the injected variables,
+which are required and have no defaults) in the injected development
+registry, and every fixture image it preloads into kind comes from the
+public upstream registries in its documented defaults.
 
 Gating: `e2e-linux` declares `depends_on: test-linux`, so the unit-test gate
 runs first. `build-linux.yml` declares `depends_on: [test-linux, e2e-linux]`
