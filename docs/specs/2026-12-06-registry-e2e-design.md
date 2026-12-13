@@ -49,7 +49,9 @@ exactly this class of defect; the Registry has no equivalent.
   fixture (the same S3 implementation the Storage component ships), pinned by
   digest like the database E2E; Storage owns its own E2E.
 - Registry token authentication (not used; htpasswd only).
-- TLS on the registry endpoint (in-cluster HTTP behind the platform proxy).
+- Alternative registry TLS termination, cert-manager integration, or a plaintext
+  listener on another Service/port. The built-in registry is always HTTPS-only
+  on `drycc-registry:5000`; the node proxy keeps its HTTP listener.
 - Multi-replica HA, performance, or upstream pull-through caching beyond the
   node proxy smoke assertions.
 - The full builder push pipeline (Builder E2E is a separate suite).
@@ -80,6 +82,14 @@ exactly this class of defect; the Registry has no equivalent.
   generates the htpasswd file from `registry-secret` credentials.
 - The chart has no `values.schema`; `username`/`password` default to random
   32-character strings unless set. The E2E sets fixed values.
+- The always-rendered `drycc-registry-tls` Secret contains `ca.key`, `ca.crt`,
+  `tls.key`, and `tls.crt`. Helm generates both certificates for exactly 3650
+  days with DNS SANs `drycc-registry`, `drycc-registry.<namespace>`,
+  `drycc-registry.<namespace>.svc`, and the loopback IP SAN `127.0.0.1`.
+  `common.secrets.lookup` preserves every
+  field byte-for-byte on ordinary upgrades. The registry mounts only
+  `tls.crt`/`tls.key`; the proxy mounts only `ca.crt` and verifies its HTTPS
+  upstream. There is no TLS disable flag or HTTP fallback.
 - `REGISTRY_STORAGE_DELETE_ENABLED` is always `true`; the daily GC CronJob
   runs `start-registry garbage-collect ... --dry-run --delete-untagged`.
 - The rclone remote inside the registry pod is preconfigured by
@@ -132,7 +142,7 @@ against a port-forwarded registry endpoint; blob inspection uses
 ### 8.3 Scenario matrix
 
 **Core profile (PR gate)** — `install → auth → push-pull → persistence →
-delete-gc`
+upgrade-idempotency → delete-gc`
 
 1. `install`
    - Start RustFS, wait Ready; build and load the registry image; install the
@@ -148,7 +158,10 @@ delete-gc`
    - Port-forward the registry Deployment (`127.0.0.1:15000 -> 5000`; the
      `drycc-registry` Service is headless and declares no ports); tag the
      pinned echo image as `127.0.0.1:15000/e2e:v1` and
-     `podman push --creds u:p --tls-verify=false --digestfile ...`.
+     `podman push --creds u:p --cert-dir <disposable-ca-dir> --tls-verify=true
+     --digestfile ...`. The serving certificate's loopback IP SAN lets the
+     client verify both CA and IP hostname without any DNS alias or
+     `/etc/hosts` change.
    - Assert `/v2/_catalog` contains `e2e`; `/v2/e2e/tags/list` contains `v1`.
    - Assert the stored repository objects exist in RustFS via
      `kubectl exec ... rclone lsf storage:registry/docker/registry/v2/repositories/e2e`
@@ -159,7 +172,13 @@ delete-gc`
    - Delete the registry pod; wait for Ready; re-establish the forward; assert
      the stored object listing is unchanged and the image still pulls with the
      same digest.
-5. `delete-gc`
+5. `upgrade-idempotency`
+   - Snapshot all four `drycc-registry-tls` fields without printing them, run
+     an ordinary `helm upgrade` with the same values, and snapshot them again.
+   - Require `ca.key`, `ca.crt`, `tls.key`, and `tls.crt` to be byte-identical.
+   - Verify the registry API with the disposable CA and pull the test image
+     again after the upgrade.
+6. `delete-gc`
    - Push two **distinct** images: the echo image as `e2e:v1` and a pinned
      alpine (`E2E_TEST_IMAGE_V2`, no shared layers with `v1`) as `e2e:v2`, so
      each config blob is a unique GC target.
@@ -178,7 +197,7 @@ delete-gc`
 the core list; both are self-contained on a fresh cluster
 (`ensure_base_install`).
 
-6. `redirect`
+7. `redirect`
    - `helm upgrade` with `values-redirect.yaml` (`redirect: "true"`), then
      replace the registry pod: the redirect value lives in `registry-secret`,
      so the pod template is unchanged and helm alone never rolls the pods.
@@ -195,7 +214,7 @@ the core list; both are self-contained on a fresh cluster
    - Revert to `values.yaml`, replace the pod again, and assert the blob GET
      is 200 (no redirect; the inline bytes are sha256-verified) and the pull
      works again.
-7. `proxy`
+8. `proxy`
    - Assert the `drycc-registry-proxy` DaemonSet has a Ready pod.
    - Through a host port-forward to the proxy pod
      (`127.0.0.1:15555 -> 8080`; the rootless-podman host→node hostPort 5555
@@ -205,18 +224,27 @@ the core list; both are self-contained on a fresh cluster
      (`limit_except GET HEAD OPTIONS`), and the registry's own endpoint still
      answers 401 without credentials.
 
-`upgrade-idempotency` (re-run `helm upgrade` with the same values; the secret
-lookup must preserve credentials and the registry must stay Ready with data
-intact) is **deferred**: it is not implemented in this delivery. Credential
-preservation across upgrades is exercised implicitly by the `redirect`
-scenario's upgrade/revert cycle.
+`upgrade-idempotency` runs against the disposable kind release and compares
+only temporary, base64-encoded snapshots; it never logs private keys. Credential
+preservation is additionally exercised by the `redirect` scenario's
+upgrade/revert cycle.
 
 ### 8.4 Assertion rules
 
 - Assert the Docker Registry v2 API responses, real status conditions, RustFS
   object listings, and image digests — never internal logs for pass/fail.
+- Host-side registry API requests use HTTPS with the disposable `ca.crt` and
+  `--resolve drycc-registry:15000:127.0.0.1`, preserving hostname verification.
+  The install-time unauthenticated 401 smoke uses this host path rather than an
+  in-pod `--insecure` loopback request, so the registry container needs no CA
+  mount. Podman pushes/pulls use the same CA in a dedicated `--cert-dir`,
+  `--tls-verify=true`, and the SAN-matching `127.0.0.1:15000` image reference,
+  with no DNS alias or resolver override. No E2E HTTPS client
+  disables certificate or hostname verification. The proxy listener remains
+  plain HTTP on its existing port.
 - Bounded condition waits; no fixed sleeps.
-- Never print the htpasswd file, passwords, or secret keys.
+- Never print the htpasswd file, passwords, CA/private keys, or TLS Secret
+  values. Test certificates and snapshots exist only in the disposable run.
 
 ### 8.5 Diagnostics and cleanup
 
@@ -286,7 +314,45 @@ Observations recorded during implementation:
   a documented GC runbook remains a separate product decision (the
   follow-up item above); no product change was made in this delivery.
 
-## 11. Risks
+## 11. TLS maintenance windows
+
+Ordinary upgrades preserve `drycc-registry-tls`; they must never delete it or
+rotate certificates as a side effect.
+
+**One-time HTTP-to-HTTPS migration.** Upgrading a release that previously used
+plaintext requires a scheduled maintenance window. Registry pushes/pulls and
+proxy traffic can fail while the registry and proxy roll onto the new protocol.
+Upgrade with the reviewed chart and existing release values, then coordinate
+both rollouts and wait for them before resuming clients:
+
+```bash
+helm upgrade registry charts/registry -n drycc-registry --reuse-values
+kubectl -n drycc-registry rollout restart deployment/drycc-registry daemonset/drycc-registry-proxy
+kubectl -n drycc-registry rollout status deployment/drycc-registry --timeout=300s
+kubectl -n drycc-registry rollout status daemonset/drycc-registry-proxy --timeout=300s
+```
+
+There is no supported plaintext fallback on port 5000. The proxy's own HTTP
+listener and read-only method restrictions do not change.
+
+**Full CA and serving-certificate rotation.** Rotation is a separate, explicit
+maintenance-window operation, never a normal upgrade. Delete the whole Secret,
+recreate it with an upgrade, and restart both workloads together so neither
+keeps using the old mounted material:
+
+```bash
+kubectl -n drycc-registry delete secret drycc-registry-tls
+helm upgrade registry charts/registry -n drycc-registry --reuse-values
+kubectl -n drycc-registry rollout restart deployment/drycc-registry daemonset/drycc-registry-proxy
+kubectl -n drycc-registry rollout status deployment/drycc-registry --timeout=300s
+kubectl -n drycc-registry rollout status daemonset/drycc-registry-proxy --timeout=300s
+```
+
+Re-run or restart every CA consumer, including builder-created gateway Jobs,
+so they fetch the new `ca.crt` before pulling. Never print the deleted or newly
+created Secret values during either procedure.
+
+## 12. Risks
 
 - **RustFS fixture compatibility:** `init-registry` creates the bucket with
   rclone (`provider=Other`) and the registry S3 driver talks to RustFS; both
@@ -301,14 +367,14 @@ Observations recorded during implementation:
 - **Shared e2e agent capacity:** RustFS plus the registry build is heavier than
   a pure render gate; keep extended scenarios off PRs.
 
-## 12. Rollout
+## 13. Rollout
 
 Delivered in this order, each step verified before the next:
 
 1. Harness, RustFS fixture, chart install, and the `install` scenario.
 2. `auth` and `push-pull` with RustFS blob verification.
-3. `persistence`, then `delete-gc`, completing the core profile:
-   `install → auth → push-pull → persistence → delete-gc`.
-4. Extended profile: `redirect`, then `proxy` (appended after the core
-   list). `upgrade-idempotency` is deferred and not implemented.
+3. `persistence`, `upgrade-idempotency`, then `delete-gc`, completing the core
+   profile: `install → auth → push-pull → persistence → upgrade-idempotency →
+   delete-gc`.
+4. Extended profile: `redirect`, then `proxy` (appended after the core list).
 5. CI pipeline, publication gating, evidence record, and design status.

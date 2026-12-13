@@ -5,6 +5,34 @@ set -eoxf pipefail
 DRYCC_STORAGE_ACCESSKEY=f4c4281665bc11ee8e0400163e04a9cd
 DRYCC_STORAGE_SECRETKEY=f4c4281665bc11ee8e0400163e04a9cd
 
+# Generate a disposable CA and serving certificate for this smoke run only.
+# The registry and proxy mounts mirror the chart's least-privilege items.
+TLS_TMP=$(mktemp -d "${TMPDIR:-/tmp}/registry-test-tls.XXXXXX")
+# shellcheck disable=SC2317
+function clean_before_exit {
+  rm -rf "${TLS_TMP}"
+  if [ -n "${REGISTRY_JOB:-}" ]; then podman kill "${REGISTRY_JOB}"; fi
+  if [ -n "${STORAGE_JOB:-}" ]; then podman kill "${STORAGE_JOB}"; fi
+  if [ -n "${PROXY_JOB:-}" ]; then podman kill "${PROXY_JOB}"; fi
+}
+trap clean_before_exit EXIT
+
+mkdir -p "${TLS_TMP}/registry" "${TLS_TMP}/proxy"
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  -subj "/CN=drycc-registry-ca" \
+  -keyout "${TLS_TMP}/ca.key" -out "${TLS_TMP}/ca.crt"
+openssl req -new -newkey rsa:2048 -nodes \
+  -subj "/CN=drycc-registry" \
+  -keyout "${TLS_TMP}/registry/tls.key" -out "${TLS_TMP}/tls.csr"
+printf 'subjectAltName=DNS:drycc-registry\n' > "${TLS_TMP}/san.ext"
+openssl x509 -req -in "${TLS_TMP}/tls.csr" \
+  -CA "${TLS_TMP}/ca.crt" -CAkey "${TLS_TMP}/ca.key" -CAcreateserial \
+  -out "${TLS_TMP}/registry/tls.crt" -days 3650 -extfile "${TLS_TMP}/san.ext"
+cp "${TLS_TMP}/ca.crt" "${TLS_TMP}/proxy/ca.crt"
+chmod 0755 "${TLS_TMP}"
+chmod 0644 "${TLS_TMP}/registry/tls.key" "${TLS_TMP}/registry/tls.crt" \
+  "${TLS_TMP}/proxy/ca.crt"
+
 
 STORAGE_JOB=$(podman run -d --rm --entrypoint init-stack \
   -e RUSTFS_ACCESS_KEY="${DRYCC_STORAGE_ACCESSKEY}" \
@@ -27,16 +55,10 @@ REGISTRY_JOB=$(podman run -d --rm \
   -e DRYCC_STORAGE_ACCESSKEY="${DRYCC_STORAGE_ACCESSKEY}" \
   -e DRYCC_STORAGE_SECRETKEY="${DRYCC_STORAGE_SECRETKEY}" \
   -e DRYCC_STORAGE_PATH_STYLE=true \
+  -e REGISTRY_HTTP_TLS_CERTIFICATE=/opt/drycc/registry/tls/tls.crt \
+  -e REGISTRY_HTTP_TLS_KEY=/opt/drycc/registry/tls/tls.key \
+  -v "${TLS_TMP}/registry:/opt/drycc/registry/tls:ro" \
   "$1" start-registry)
-
-# shellcheck disable=SC2317
-function clean_before_exit {
-  # delay before exiting, so stdout/stderr flushes through the logging system
-  podman kill "${REGISTRY_JOB}"
-  podman kill "${STORAGE_JOB}"
-  podman kill "${PROXY_JOB}"
-}
-trap clean_before_exit EXIT
 
 # let the registry run for a few seconds
 REGISTRY_IP=$(podman inspect --format "{{ .NetworkSettings.IPAddress }}" "${REGISTRY_JOB}")
@@ -47,9 +69,11 @@ echo -e "\\033[32m---> S3 service ${REGISTRY_IP}:5000 ready...\\033[0m"
 # proxy job
 PROXY_JOB=$(podman run -d \
   -p 15555:8080 \
-  -e DRYCC_REGISTRY_HOST="${REGISTRY_IP}:5000" \
+  --add-host "drycc-registry:${REGISTRY_IP}" \
+  -e DRYCC_REGISTRY_HOST="drycc-registry:5000" \
   -e DRYCC_REGISTRY_USERNAME=admin \
   -e DRYCC_REGISTRY_PASSWORD=admin \
+  -v "${TLS_TMP}/proxy:/opt/drycc/nginx/tls:ro" \
   "$1" start-proxy)
 
 # let the registry proxy run for a few seconds

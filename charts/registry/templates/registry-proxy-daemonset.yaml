@@ -96,3 +96,14 @@ spec:
         ports:
         - containerPort: 8080
           hostPort: {{.Values.proxy.port}}
+        volumeMounts:
+        - name: registry-proxy-tls
+          mountPath: /opt/drycc/nginx/tls
+          readOnly: true
+      volumes:
+      - name: registry-proxy-tls
+        secret:
+          secretName: drycc-registry-tls
+          items:
+          - key: ca.crt
+            path: ca.crt

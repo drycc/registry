@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 REGISTRY_HOST=${DRYCC_REGISTRY_HOST:?no host}
+REGISTRY_CA_CERT=/opt/drycc/nginx/tls/ca.crt
 AUTHORIZATION=$(echo -ne "${DRYCC_REGISTRY_USERNAME:? no username}":"${DRYCC_REGISTRY_PASSWORD:? no password}" | base64 -w 0)
 
 cat /opt/drycc/nginx/conf/registry.conf.tpl > /opt/drycc/nginx/conf/registry.conf
@@ -8,7 +9,7 @@ sed -i "s#%REGISTRY_HOST%#${REGISTRY_HOST}#g" /opt/drycc/nginx/conf/registry.con
 sed -i "s#%AUTHORIZATION%#${AUTHORIZATION}#g" /opt/drycc/nginx/conf/registry.conf
 
 # wait for registry to come online
-while ! curl -sS "$REGISTRY_HOST" &>/dev/null; do
+while ! curl -sS --cacert "$REGISTRY_CA_CERT" "https://$REGISTRY_HOST" &>/dev/null; do
 	echo "waiting for the registry (%s) to come online..."
 	echo "$REGISTRY_HOST"
 	sleep 1

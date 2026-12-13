@@ -281,15 +281,16 @@ registry_pod_exec() {
   kubectl -n "$REGISTRY_NAMESPACE" exec deploy/drycc-registry -- "$@"
 }
 
-# registry_unauthenticated_401: an in-pod unauthenticated GET /v2/ must
-# answer 401 with the Basic challenge main.go configures
-# (REGISTRY_AUTH_HTPASSWD_REALM=basic-realm). Header names are matched
-# case-insensitively: Go canonicalizes WWW-Authenticate to
-# Www-Authenticate on the wire. Only response headers are printed, never
-# credentials.
+# registry_unauthenticated_401: a host-side unauthenticated GET /v2/ through
+# the verified registry forward must answer 401 with the Basic challenge
+# main.go configures (REGISTRY_AUTH_HTPASSWD_REALM=basic-realm). Keeping this
+# smoke on the host lets it verify the disposable CA and service DNS SAN without
+# mounting the CA into the registry container. Header names are matched
+# case-insensitively: Go canonicalizes WWW-Authenticate to Www-Authenticate on
+# the wire. Only response headers are printed, never credentials.
 registry_unauthenticated_401() {
   local headers
-  headers=$(registry_pod_exec curl -sS -o /dev/null -D - http://127.0.0.1:5000/v2/) || return 1
+  headers=$(e2e_curl -sS -o /dev/null -D - --max-time 10 "$REGISTRY_V2_URL") || return 1
   printf '%s' "$headers" | grep -Eq '^HTTP/[0-9.]+ 401' || return 1
   printf '%s' "$headers" | grep -Fqi 'WWW-Authenticate: Basic realm="basic-realm"'
 }
@@ -300,8 +301,18 @@ registry_unauthenticated_401() {
 # targets the Deployment: the drycc-registry Service is headless and declares
 # no ports, so `kubectl port-forward svc/...` cannot resolve a service port.
 REGISTRY_LOCAL_PORT=15000
-REGISTRY_V2_URL=http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/
+REGISTRY_V2_URL=https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/
+REGISTRY_CA_CERT=${REGISTRY_CA_CERT:-$E2E_TMP/registry-ca.crt}
+REGISTRY_IMAGE_CLIENT_CERT_DIR=${REGISTRY_IMAGE_CLIENT_CERT_DIR:-$E2E_TMP/registry-image-client-certs}
 REGISTRY_PORT_FORWARD_PID=
+
+# e2e_curl adds the disposable registry CA and maps the certificate's service
+# DNS name to the host port-forward. HTTP storage/proxy requests accept these
+# options unchanged; only the registry HTTPS connection uses them.
+e2e_curl() {
+  curl --cacert "$REGISTRY_CA_CERT" \
+    --resolve "drycc-registry:$REGISTRY_LOCAL_PORT:127.0.0.1" "$@"
+}
 
 # registry_credentials: read the chart's registry-secret username/password
 # (base64-decoded) into REGISTRY_USERNAME/REGISTRY_PASSWORD. The values are
@@ -326,16 +337,97 @@ registry_credentials() {
   REGISTRY_PASSWORD=$password
 }
 
+# registry_tls_ca: copy only the CA certificate from the disposable test
+# cluster into this run's temporary directory. Never print certificate or key
+# material. The cached file is reused when a port-forward is restarted.
+registry_tls_ca() {
+  if [ -s "$REGISTRY_CA_CERT" ]; then
+    return 0
+  fi
+  local encoded temporary
+  encoded=$(kubectl -n "$REGISTRY_NAMESPACE" get secret drycc-registry-tls \
+    -o jsonpath='{.data.ca\.crt}') || {
+    printf 'could not read ca.crt from drycc-registry-tls\n' >&2
+    return 1
+  }
+  if [ -z "$encoded" ]; then
+    printf 'drycc-registry-tls has an empty ca.crt\n' >&2
+    return 1
+  fi
+  temporary="$REGISTRY_CA_CERT.tmp"
+  if ! printf '%s' "$encoded" | base64 -d > "$temporary" || [ ! -s "$temporary" ]; then
+    rm -f "$temporary"
+    printf 'could not decode ca.crt from drycc-registry-tls\n' >&2
+    return 1
+  fi
+  chmod 600 "$temporary"
+  mv "$temporary" "$REGISTRY_CA_CERT"
+}
+
+# registry_image_client_config: prepare the disposable CA used only by host
+# Podman pushes/pulls. The serving certificate includes a loopback IP SAN, so
+# clients connect directly to 127.0.0.1 with CA and hostname verification and
+# never depend on host DNS aliases or /etc/hosts.
+registry_image_client_config() {
+  registry_tls_ca || return 1
+  mkdir -p "$REGISTRY_IMAGE_CLIENT_CERT_DIR" || return 1
+  cp "$REGISTRY_CA_CERT" "$REGISTRY_IMAGE_CLIENT_CERT_DIR/ca.crt" || return 1
+}
+
+registry_podman() {
+  HTTPS_PROXY='' HTTP_PROXY='' https_proxy='' http_proxy='' \
+    podman "$@"
+}
+
+# registry_tls_snapshot <output>: capture all four generated fields for a
+# byte-for-byte comparison across an ordinary upgrade. Values are validated
+# and written without being logged; the file and cluster are disposable.
+registry_tls_snapshot() {
+  local destination=$1 secret_json
+  secret_json=$(kubectl -n "$REGISTRY_NAMESPACE" get secret drycc-registry-tls \
+    -o json) || {
+    printf 'could not read drycc-registry-tls for the upgrade comparison\n' >&2
+    return 1
+  }
+  printf '%s' "$secret_json" | python3 -c '
+import base64
+import binascii
+import json
+import os
+import sys
+
+try:
+    data = json.load(sys.stdin).get("data", {})
+    lines = []
+    for field in ("ca.key", "ca.crt", "tls.key", "tls.crt"):
+        encoded = data[field]
+        if not encoded:
+            raise ValueError(f"{field} is empty")
+        base64.b64decode(encoded, validate=True)
+        lines.append(f"{field}={encoded}\n")
+except (KeyError, TypeError, ValueError, binascii.Error) as error:
+    raise SystemExit(f"invalid drycc-registry-tls data: {error}")
+
+destination = sys.argv[1]
+temporary = destination + ".tmp"
+with open(temporary, "w", encoding="utf-8") as output:
+    output.writelines(lines)
+os.chmod(temporary, 0o600)
+os.replace(temporary, destination)
+' "$destination"
+}
+
 # port_forward_registry: forward the registry API to the host in the
 # background and wait until /v2/ answers with any HTTP status (the
 # unauthenticated 401 proves the tunnel works). Records the PID so cleanup
 # and restart_port_forward can stop it.
 port_forward_registry() {
+  registry_tls_ca || fail "could not prepare the disposable registry CA"
   log "port-forward registry 127.0.0.1:$REGISTRY_LOCAL_PORT -> 5000"
   kubectl -n "$REGISTRY_NAMESPACE" port-forward deploy/drycc-registry \
     "$REGISTRY_LOCAL_PORT:5000" > "$E2E_TMP/port-forward-registry.log" 2>&1 &
   REGISTRY_PORT_FORWARD_PID=$!
-  if ! wait_for 60 curl -s -o /dev/null --max-time 5 "$REGISTRY_V2_URL"; then
+  if ! wait_for 60 e2e_curl -s -o /dev/null --max-time 5 "$REGISTRY_V2_URL"; then
     fail "registry did not become reachable at $REGISTRY_V2_URL (port-forward log: $E2E_TMP/port-forward-registry.log)"
   fi
 }
@@ -374,7 +466,7 @@ port_forward_storage() {
   kubectl -n "$REGISTRY_NAMESPACE" port-forward svc/drycc-storage \
     "$STORAGE_LOCAL_PORT:9000" > "$E2E_TMP/port-forward-storage.log" 2>&1 &
   STORAGE_PORT_FORWARD_PID=$!
-  if ! wait_for 60 curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$STORAGE_LOCAL_PORT/"; then
+  if ! wait_for 60 e2e_curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$STORAGE_LOCAL_PORT/"; then
     fail "RustFS did not become reachable at 127.0.0.1:$STORAGE_LOCAL_PORT (port-forward log: $E2E_TMP/port-forward-storage.log)"
   fi
 }
@@ -397,7 +489,7 @@ assert_v2_status() {
   local expected=$1
   shift
   local headers status
-  if ! headers=$(curl -sS -D - -o /dev/null --max-time 10 "$@" "$REGISTRY_V2_URL"); then
+  if ! headers=$(e2e_curl -sS -D - -o /dev/null --max-time 10 "$@" "$REGISTRY_V2_URL"); then
     printf 'curl request to %s failed\n' "$REGISTRY_V2_URL" >&2
     return 1
   fi
@@ -448,6 +540,7 @@ REGISTRY_PUSHED_DIGEST_V2=
 push_image_ref() {
   local image=$1 tag=$2 digestfile=$3 outvar=$4 digest
   local ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$tag"
+  registry_image_client_config || fail "could not configure verified registry image clients"
   log "push $ref (from $image)"
   podman image exists "$image" || podman pull "$image" \
     || fail "could not pull the test image $image"
@@ -455,7 +548,8 @@ push_image_ref() {
     || fail "could not tag $image as $ref"
   # Never read a stale digest file from an earlier push.
   rm -f "$digestfile"
-  podman push --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" --tls-verify=false \
+  registry_podman push --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    --cert-dir "$REGISTRY_IMAGE_CLIENT_CERT_DIR" --tls-verify=true \
     --digestfile "$digestfile" "$ref" \
     || fail "podman push to $ref failed"
   digest=$(cat "$digestfile" 2> /dev/null) \
@@ -491,8 +585,10 @@ pull_image_ref() {
   local ref="127.0.0.1:$REGISTRY_LOCAL_PORT/$E2E_TEST_REPO:$tag"
   [ -n "$expected" ] \
     || fail "no pushed digest recorded for $ref; the push must run first"
+  registry_image_client_config || fail "could not configure verified registry image clients"
   log "pull $ref back through the forward"
-  podman pull --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" --tls-verify=false "$ref" \
+  registry_podman pull --creds "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    --cert-dir "$REGISTRY_IMAGE_CLIENT_CERT_DIR" --tls-verify=true "$ref" \
     || fail "podman pull of $ref failed"
   pulled=$(podman inspect --format '{{.Digest}}' "$ref") \
     || fail "could not inspect the pulled image digest for $ref"
@@ -542,9 +638,9 @@ registry_storage_redirect_disable() {
 # credential is never printed. Returns curl's exit status on a request error.
 registry_blob_headers() {
   local repo=$1 digest=$2
-  curl -sS -D - -o /dev/null --max-time 10 \
+  e2e_curl -sS -D - -o /dev/null --max-time 10 \
     -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/blobs/$digest"
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$repo/blobs/$digest"
 }
 
 # registry_manifest_blob_digests <repo> <manifest-digest>: GET the stored
@@ -556,9 +652,9 @@ registry_blob_headers() {
 # printed on a parse failure for diagnostics; the -u credential is never printed.
 registry_manifest_blob_digests() {
   local repo=$1 digest=$2 body digests
-  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+  body=$(e2e_curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
     -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest") || return 1
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest") || return 1
   if ! digests=$(printf '%s' "$body" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -594,7 +690,7 @@ fetch_blob_verified() {
   local expected=$1 out=$2 url=$3
   shift 3
   local status sum actual
-  if ! status=$(curl -sS --max-time 60 -o "$out" -w '%{http_code}' "$@" "$url"); then
+  if ! status=$(e2e_curl -sS --max-time 60 -o "$out" -w '%{http_code}' "$@" "$url"); then
     printf 'blob fetch from %s failed (curl error)\n' "$url" >&2
     return 1
   fi
@@ -664,7 +760,7 @@ verify_redirected_blob() {
   local repo=$1 digest=$2 hex location
   hex=${digest#sha256:}
   fetch_blob_verified "$digest" "$E2E_TMP/blob-$hex.chain" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/blobs/$digest" \
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$repo/blobs/$digest" \
     -L --resolve "drycc-storage:9000:127.0.0.1" \
     -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" || return 1
   location=$(registry_redirect_location "$repo" "$digest") || return 1
@@ -699,7 +795,7 @@ port_forward_proxy() {
     "$REGISTRY_PROXY_LOCAL_PORT:8080" > "$E2E_TMP/port-forward-proxy.log" 2>&1 &
   REGISTRY_PROXY_PORT_FORWARD_PID=$!
   REGISTRY_PROXY_BASE="http://127.0.0.1:$REGISTRY_PROXY_LOCAL_PORT"
-  if ! wait_for 60 curl -s -o /dev/null --max-time 5 "$REGISTRY_PROXY_BASE/v2/"; then
+  if ! wait_for 60 e2e_curl -s -o /dev/null --max-time 5 "$REGISTRY_PROXY_BASE/v2/"; then
     fail "registry-proxy did not become reachable at $REGISTRY_PROXY_BASE (port-forward log: $E2E_TMP/port-forward-proxy.log)"
   fi
 }
@@ -719,7 +815,7 @@ stop_port_forward_proxy() {
 # body (no credentials) is printed on a mismatch for diagnostics.
 proxy_catalog_has() {
   local repo=$1 body
-  body=$(curl -sS --max-time 10 "$REGISTRY_PROXY_BASE/v2/_catalog") || return 1
+  body=$(e2e_curl -sS --max-time 10 "$REGISTRY_PROXY_BASE/v2/_catalog") || return 1
   if ! printf '%s' "$body" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -736,7 +832,7 @@ sys.exit(0 if sys.argv[1] in (data.get("repositories") or []) else 1)
 # the request never reaches the registry. Returns curl's exit status on error.
 proxy_write_status() {
   local method=$1
-  curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+  e2e_curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
     -X "$method" "$REGISTRY_PROXY_BASE/v2/$E2E_TEST_REPO/blobs/uploads/"
 }
 
@@ -748,8 +844,8 @@ proxy_write_status() {
 # succeeding parser (no dependence on the caller's pipefail).
 registry_catalog_has() {
   local repo=$1 body
-  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/_catalog") || return 1
+  body=$(e2e_curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/_catalog") || return 1
   if ! printf '%s' "$body" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -765,8 +861,8 @@ sys.exit(0 if sys.argv[1] in (data.get("repositories") or []) else 1)
 # tags field matches nothing).
 registry_tag_has() {
   local repo=$1 tag=$2 body
-  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/tags/list") || return 1
+  body=$(e2e_curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$repo/tags/list") || return 1
   if ! printf '%s' "$body" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -837,9 +933,9 @@ registry_blob_path() {
 # carries no credentials) and return 1. The -u credential is never printed.
 registry_manifest_config_digest() {
   local repo=$1 digest=$2 body config
-  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+  body=$(e2e_curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
     -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest") || return 1
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest") || return 1
   config=$(printf '%s' "$body" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -860,10 +956,10 @@ sys.stdout.write((data.get("config") or {}).get("digest") or "")
 # deleted manifest answers 404. Returns curl's exit status on a request error.
 registry_manifest_status() {
   local repo=$1 digest=$2
-  curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+  e2e_curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
     -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
     -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest"
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest"
 }
 
 # registry_delete_manifest <repo> <digest>: DELETE the manifest by digest
@@ -872,10 +968,10 @@ registry_manifest_status() {
 # code on stderr (never the credential) and return 1.
 registry_delete_manifest() {
   local repo=$1 digest=$2 status
-  status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+  status=$(e2e_curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
     -X DELETE -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
     -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest") || return 1
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$repo/manifests/$digest") || return 1
   if [ "$status" != "202" ]; then
     printf 'DELETE of %s manifest %s: expected HTTP 202, got %s\n' \
       "$repo" "$digest" "${status:-none}" >&2
@@ -889,8 +985,8 @@ registry_delete_manifest() {
 # "absent". The -u credential is never printed.
 registry_tag_absent() {
   local repo=$1 tag=$2 body
-  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$repo/tags/list") || return 1
+  body=$(e2e_curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$repo/tags/list") || return 1
   printf '%s' "$body" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)

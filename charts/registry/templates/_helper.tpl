@@ -4,6 +4,10 @@ env:
   value: "true"
 - name: REGISTRY_LOG_LEVEL
   value: info
+- name: "REGISTRY_HTTP_TLS_CERTIFICATE"
+  value: /opt/drycc/registry/tls/tls.crt
+- name: "REGISTRY_HTTP_TLS_KEY"
+  value: /opt/drycc/registry/tls/tls.key
 - name: "REGISTRY_HTTP_SECRET"
   valueFrom:
     secretKeyRef:

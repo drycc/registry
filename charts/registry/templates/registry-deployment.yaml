@@ -65,6 +65,7 @@ spec:
           httpGet:
             path: /
             port: 5000
+            scheme: HTTPS
           initialDelaySeconds: 30
           periodSeconds: 5
           timeoutSeconds: 1
@@ -74,6 +75,7 @@ spec:
           httpGet:
             path: /
             port: 5000
+            scheme: HTTPS
           initialDelaySeconds: 30
           periodSeconds: 5
           timeoutSeconds: 1
@@ -82,10 +84,13 @@ spec:
         {{- end }}
         ports:
         - containerPort: 5000
-          name: http
+          name: https
         volumeMounts:
         - name: registry-storage
           mountPath: /var/lib/registry
+        - name: registry-tls
+          mountPath: /opt/drycc/registry/tls
+          readOnly: true
       securityContext:
         fsGroup: 1001
         runAsGroup: 1001
@@ -93,3 +98,11 @@ spec:
       volumes:
       - name: registry-storage
         emptyDir: {}
+      - name: registry-tls
+        secret:
+          secretName: drycc-registry-tls
+          items:
+          - key: tls.crt
+            path: tls.crt
+          - key: tls.key
+            path: tls.key

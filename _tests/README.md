@@ -7,9 +7,11 @@ shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `e2e_cluster_name`, `setup_kind`, `cleanup`, `dump_diagnostics`,
 `kind_load_image`, `install_storage_fixture`, `build_and_load`,
 `install_chart`, `wait_registry_ready`, `registry_pod_exec`,
-`registry_unauthenticated_401`, `registry_credentials`,
-`port_forward_registry`, `stop_port_forward`, `restart_port_forward`,
-`assert_v2_status`, `push_test_image`, `pull_test_image`,
+`registry_unauthenticated_401`, `registry_credentials`, `registry_tls_ca`,
+`registry_image_client_config`, `registry_podman`, `registry_tls_snapshot`,
+`e2e_curl`, `port_forward_registry`,
+`stop_port_forward`, `restart_port_forward`, `assert_v2_status`,
+`push_test_image`, `pull_test_image`,
 `registry_catalog_has`, `registry_tag_has`, `registry_path_exists`,
 `registry_path_listing`, `push_test_image_v2`, `pull_test_image_v2`,
 `registry_blob_path`, `registry_path_absent`,
@@ -26,8 +28,8 @@ shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 conventions.
 
 The core scenario registry holds `install`, `auth`, `push-pull`,
-`persistence`, and `delete-gc`. The extended profile adds `redirect` and
-`proxy` (after the core list).
+`persistence`, `upgrade-idempotency`, and `delete-gc`. The extended profile
+adds `redirect` and `proxy` (after the core list).
 
 `install`: build and preload the images,
 install the RustFS storage fixture and the registry chart in its default
@@ -39,8 +41,11 @@ required because `install-stack` adds rclone to PATH only for the image
 entrypoint, while `kubectl exec` sees the image ENV PATH),
 the htpasswd file exists and is non-empty in the pod (presence only; its
 contents and the password are never printed), and an unauthenticated
-in-pod `GET /v2/` returns 401 with `WWW-Authenticate: Basic
-realm="basic-realm"`.
+host-side HTTPS `GET /v2/` returns 401 with `WWW-Authenticate: Basic
+realm="basic-realm"`. The install smoke establishes the registry forward and
+uses the same disposable CA and `drycc-registry` DNS SAN verification as the
+other host requests, so the registry container continues to mount only its
+serving keypair and no E2E client uses `--insecure`.
 
 `auth`: verify the htpasswd Basic challenge end-to-end from the host
 through a `kubectl port-forward` of the registry Deployment
@@ -50,10 +55,14 @@ through a `kubectl port-forward` of the registry Deployment
 Secret is unreadable or either value is empty). The forward targets the
 Deployment because the `drycc-registry` Service is headless and declares
 no ports, so a service forward cannot resolve a service port.
+`registry_tls_ca` copies only `ca.crt` from the disposable
+`drycc-registry-tls` Secret into `$E2E_TMP` without printing it. `e2e_curl`
+uses that CA and `--resolve drycc-registry:15000:127.0.0.1`, so requests to
+`https://drycc-registry:15000/v2/` retain both chain and hostname verification.
 `port_forward_registry` records the forward PID (stopped by `cleanup` and
 re-established by `restart_port_forward`) and waits until `/v2/` answers
 with any HTTP status. Three assertions follow, each capturing response
-headers with `curl -sS -D - -o /dev/null` and failing with the
+headers with `e2e_curl -sS -D - -o /dev/null` and failing with the
 expected/actual code and headers (never the request credential):
 
 - unauthenticated `GET /v2/` → **401** with `WWW-Authenticate: Basic
@@ -71,15 +80,20 @@ being installed; `E2E_ONLY=auth` therefore requires an already-installed
 verify the storage backend. `push_test_image` pulls the tag-pinned
 `E2E_TEST_IMAGE` (default `docker.io/hashicorp/http-echo:0.2.3`, the
 Gateway E2E image) on the host with the exists-or-pull convention, retags
-it to `127.0.0.1:15000/e2e:v1`, pushes with
-`podman push --creds <registry-secret credentials> --tls-verify=false
---digestfile <tmp>/registry-pushed-digest` (the credentials are never
-printed), and records the pushed manifest digest from the digest file
-into `REGISTRY_PUSHED_DIGEST`. The digest file — not a local
-`podman inspect` — is authoritative: podman can recompress blobs on push,
-so the local image's `.Digest` may differ from the manifest the registry
-actually stores (verified against the stored revision link). Four
-assertions follow:
+it to `127.0.0.1:15000/e2e:v1`, and pushes with
+`podman push --creds <registry-secret credentials> --cert-dir
+<tmp>/registry-image-client-certs --tls-verify=true --digestfile
+<tmp>/registry-pushed-digest` (the credentials are never printed).
+`registry_image_client_config` copies the disposable CA into that dedicated
+certificate directory. The serving certificate has DNS SANs plus a loopback IP
+SAN, so the image client connects directly to `127.0.0.1:15000` with CA and IP
+hostname verification; no `HOSTALIASES`, cgo resolver override, or `/etc/hosts`
+change is needed. The pushed manifest digest is recorded from the digest file
+into `REGISTRY_PUSHED_DIGEST`. The
+digest file — not a local `podman inspect` — is authoritative: podman can
+recompress blobs on push, so the local image's `.Digest` may differ from the
+manifest the registry actually stores (verified against the stored revision
+link). Four assertions follow:
 
 - `GET /v2/_catalog` (authenticated) lists `e2e` — exact JSON membership
   via `registry_catalog_has`, never a substring match;
@@ -95,9 +109,12 @@ assertions follow:
   The leading `registry/` segment is the S3 rootdirectory `main.go` sets
   (`REGISTRY_STORAGE_S3_ROOTDIRECTORY="/registry"`), ahead of the standard
   distribution `docker/registry/v2` layout;
-- `podman pull --creds ... --tls-verify=false 127.0.0.1:15000/e2e:v1`
-  succeeds and the pulled manifest digest equals the pushed one
-  (`pull_test_image`).
+- `podman pull --creds ... --cert-dir <tmp>/registry-image-client-certs
+  --tls-verify=true 127.0.0.1:15000/e2e:v1` succeeds with the same CA and IP
+  hostname verification, and the pulled manifest digest equals the pushed one
+  (`pull_test_image`). Thus both the chain and loopback IP SAN are authenticated
+  for the real image pull; no independent curl assertion is needed to
+  compensate for an unverified image client.
 
 `persistence`: prove the pushed image survives a registry pod replacement
 (the RustFS fixture keeps its data; only the registry pod is disposable).
@@ -111,6 +128,14 @@ report the stale pre-deletion status), re-establishes the port-forward
 the listing is unchanged and the image pulls back with the same manifest
 digest. When run alone on a reused cluster (`E2E_ONLY=persistence`) it
 pushes the test image first if this process has no recorded digest.
+
+`upgrade-idempotency`: prove an ordinary chart upgrade preserves TLS material.
+The scenario is self-contained through `ensure_base_install`, snapshots
+`ca.key`, `ca.crt`, `tls.key`, and `tls.crt` into mode-0600 files under the
+disposable `$E2E_TMP`, upgrades with the same values, and compares all four
+fields byte-for-byte without printing them. It then makes a CA-verified HTTPS
+API request and pulls the test image again. The temporary snapshots and test
+certificates are removed with the kind cluster and run directory.
 
 `delete-gc`: verify manifest deletion and real garbage collection with two
 **distinct** images (not two tags of one image), so the GC assertion is
@@ -168,7 +193,8 @@ The blob's storage object path is
 profile and depend on the chart being installed; `E2E_ONLY=push-pull` /
 `E2E_ONLY=persistence` / `E2E_ONLY=delete-gc` therefore require an
 already-installed (reused) cluster. `delete-gc` pushes both images itself,
-so it is self-contained on a reused cluster.
+so it is self-contained on a reused cluster. `upgrade-idempotency` calls
+`ensure_base_install`, so it also works on a fresh cluster.
 
 ### Extended scenarios (`PROFILE=extended`)
 
@@ -252,7 +278,9 @@ host→node hostPort DNAT return path does not deliver the response (verified:
 node-local `127.0.0.1:5555` and node→`podIP:8080` both answer 200, while the
 host curl to `nodeIP:5555` gets `Empty reply from server`). The port-forward to
 the DaemonSet pod is the portable, root-free path that exercises the identical
-nginx behavior. Through the proxy:
+nginx behavior. The proxy mounts only `ca.crt`, uses an HTTPS upstream with
+`proxy_ssl_verify on`, and verifies the `drycc-registry` service hostname;
+its own listener remains HTTP. Through the proxy:
 
 - an **unauthenticated** `GET /v2/_catalog` lists `e2e`
   (`proxy_catalog_has`, exact JSON membership) — the proxy nginx injects the
@@ -372,6 +400,7 @@ _tests/registry-e2e.sh --only install
 _tests/registry-e2e.sh --only auth         # needs an installed (reused) cluster
 _tests/registry-e2e.sh --only push-pull    # needs an installed (reused) cluster
 _tests/registry-e2e.sh --only persistence # needs an installed (reused) cluster
+_tests/registry-e2e.sh --only upgrade-idempotency  # self-contained (fresh ok)
 _tests/registry-e2e.sh --only delete-gc   # needs an installed (reused) cluster
 PROFILE=extended _tests/registry-e2e.sh --only redirect  # self-contained (fresh ok)
 PROFILE=extended _tests/registry-e2e.sh --only proxy     # self-contained (fresh ok)
@@ -417,11 +446,14 @@ make test-chart
 # or: bash _tests/test_chart.sh
 ```
 
-Requires Helm and Python 3, downloads the chart's `common` dependency, and
-renders the chart without contacting a Kubernetes cluster. The regression test
-asserts that the unconditional GC CronJob uses `drycc-registry` and that the
-same rendering creates that ServiceAccount. Neither resource has an
-enable/create switch, so there is no disabled rendering to exercise.
+Requires Helm, OpenSSL, and Python 3, downloads the chart's `common`
+dependency, and renders the chart without contacting a Kubernetes cluster. In
+addition to the GC ServiceAccount assertion, the test decodes only newly
+rendered disposable certificates and verifies matching keypairs, exactly 3650
+days of validity, the three required service DNS SANs, and the loopback IP SAN
+in both the default and a custom namespace. It also asserts the registry HTTPS probes and restricted
+TLS mounts, plus the proxy's CA-only mount and unchanged HTTP listener. The TLS
+Secret is unconditional; there is no disabled rendering to exercise.
 
 ### Harness unit tests
 
@@ -448,20 +480,26 @@ before install, the exact install command with `IfNotPresent` and no
 storage overrides, loud failure when VERSION is unset),
 `wait_registry_ready`, `registry_pod_exec` (plus the scenario's
 absolute-path rclone bucket assertion), `registry_unauthenticated_401`
-(401 + Basic realm acceptance; 200, missing/wrong realm, and curl failure
-rejection), the auth helpers (`registry_credentials` reads and decodes
-`registry-secret` without printing and fails loudly on an empty/unreadable
-Secret; `port_forward_registry` forwards `15000:5000`, waits, records and
+(CA/hostname-verified HTTPS 401 + Basic realm acceptance, with explicit rejection
+of the former in-pod `--insecure` invocation; 200, missing/wrong realm, and curl
+failure rejection), the TLS helpers (`registry_tls_ca` writes only the disposable CA;
+`registry_tls_snapshot` captures all four fields; neither prints Secret values
+and both fail loudly on unreadable material), the auth helpers
+(`registry_credentials` reads and decodes `registry-secret` without printing
+and fails loudly on an empty/unreadable Secret;
+`port_forward_registry` forwards `15000:5000`, waits, records and
 stops the PID; `restart_port_forward` kills the old forward and starts a
 new one; `assert_v2_status` accepts the expected status, captures headers,
 and reports code/headers on failure without leaking the `-u` credential),
 the push/pull helpers (`push_test_image` pulls the pinned echo image with
-the exists-or-pull convention, retags to `127.0.0.1:15000/e2e:v1`, pushes
-with redacted `--creds` and `--tls-verify=false`, records the pushed
-manifest digest from `--digestfile`, and fails loudly on pull/push error,
-a missing digest file, or a bad digest;
-`pull_test_image` pulls back with redacted creds and fails on a digest
-mismatch, a missing pushed digest, or a pull error;
+the exists-or-pull convention, retags to `127.0.0.1:15000/e2e:v1`, and
+pushes with redacted `--creds`, the disposable `--cert-dir`, and
+`--tls-verify=true`; assertions also require the loopback IP SAN path without
+`HOSTALIASES` and reject `--tls-verify=false` and DNS-name image references. The
+helper records the pushed manifest digest from `--digestfile` and fails loudly
+on pull/push error, a missing digest file, or a bad digest;
+`pull_test_image` pulls back with the same verified configuration and fails on
+a digest mismatch, a missing pushed digest, or a pull error;
 `registry_catalog_has`/`registry_tag_has` match exact JSON membership and
 reject null tags, curl errors, and invalid JSON without leaking the
 credential; `registry_path_exists` requires a non-empty listing via

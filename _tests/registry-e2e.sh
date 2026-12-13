@@ -66,7 +66,9 @@ export PATH="$E2E_TMP/bin:$PATH"
 # pulls the image back and compares manifest digests. `persistence`
 # replaces the registry pod and proves the pushed image survives: the
 # stored object listing is unchanged and the pull-back digest still
-# matches. `delete-gc` pushes two distinct images, deletes the first
+# matches. `upgrade-idempotency` upgrades with unchanged values and proves all
+# four TLS Secret fields stay byte-identical, then repeats a verified request
+# and image pull. `delete-gc` pushes two distinct images, deletes the first
 # manifest by digest, runs the real garbage collection, and asserts the
 # deleted image's unique config blob is removed from RustFS while the
 # retained image's blob survives and still pulls; it also runs a one-off
@@ -90,7 +92,7 @@ export PATH="$E2E_TMP/bin:$PATH"
 # (nginx injects the Basic Authorization header), that POST/PUT through the
 # proxy are denied (403, nginx limit_except), and that the registry's own
 # endpoint still requires auth (401).
-CORE_SCENARIOS=(install auth push-pull persistence delete-gc)
+CORE_SCENARIOS=(install auth push-pull persistence upgrade-idempotency delete-gc)
 EXTENDED_SCENARIOS=(redirect proxy)
 
 scenario_install() {
@@ -112,8 +114,9 @@ scenario_install() {
     || fail "htpasswd file missing or empty in the registry pod"
 
   log "assert unauthenticated GET /v2/ returns 401 with Basic realm=basic-realm"
+  port_forward_registry
   wait_for 60 registry_unauthenticated_401 \
-    || fail 'unauthenticated GET /v2/ did not return 401 with WWW-Authenticate: Basic realm="basic-realm"'
+    || fail 'verified unauthenticated GET /v2/ did not return 401 with WWW-Authenticate: Basic realm="basic-realm"'
 }
 
 # scenario_auth: htpasswd Basic authentication through a host port-forward.
@@ -121,7 +124,7 @@ scenario_install() {
 # and are never printed — not in logs, not in failure messages.
 scenario_auth() {
   registry_credentials
-  port_forward_registry
+  restart_port_forward
 
   log "assert unauthenticated GET /v2/ returns 401 with Basic realm=basic-realm"
   local headers
@@ -139,7 +142,7 @@ $headers"
   assert_v2_status 200 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" > /dev/null \
     || fail 'GET /v2/ with the registry-secret credentials did not return 200'
   local body
-  body=$(curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" "$REGISTRY_V2_URL") \
+  body=$(e2e_curl -sS --max-time 10 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" "$REGISTRY_V2_URL") \
     || fail 'authenticated GET /v2/ body request failed'
   # The API base endpoint answers with the empty JSON object; tolerate the
   # trailing newline some encoders emit, never any other content.
@@ -210,6 +213,39 @@ scenario_persistence() {
   fi
   log "stored object listing unchanged across the pod replacement"
 
+  pull_test_image
+}
+
+# scenario_upgrade_idempotency: an ordinary chart upgrade must preserve all
+# generated TLS fields byte-for-byte. The Secret snapshots stay in this run's
+# disposable temporary directory and are compared without printing key material.
+# A verified API request and a real image pull after the upgrade prove that the
+# retained serving certificate and CA still work.
+scenario_upgrade_idempotency() {
+  ensure_base_install
+  registry_credentials
+  restart_port_forward
+  if [ -z "${REGISTRY_PUSHED_DIGEST:-}" ]; then
+    push_test_image
+  fi
+
+  local before="$E2E_TMP/registry-tls-before"
+  local after="$E2E_TMP/registry-tls-after"
+  registry_tls_snapshot "$before" \
+    || fail "could not snapshot drycc-registry-tls before the ordinary upgrade"
+
+  upgrade_chart "$REPO_ROOT/_tests/values.yaml"
+  wait_registry_ready
+  restart_port_forward
+
+  registry_tls_snapshot "$after" \
+    || fail "could not snapshot drycc-registry-tls after the ordinary upgrade"
+  cmp -s "$before" "$after" \
+    || fail "drycc-registry-tls cert/key fields changed during an ordinary upgrade"
+  log "ca.key, ca.crt, tls.key and tls.crt are byte-identical across the upgrade"
+
+  assert_v2_status 200 -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" > /dev/null \
+    || fail "verified HTTPS /v2/ request failed after the ordinary upgrade"
   pull_test_image
 }
 
@@ -311,7 +347,7 @@ scenario_redirect() {
   # distribution 3.1.2 server). The manifest's own endpoint serves the exact
   # pushed bytes inline even with the blob redirect enabled; sha256-verify them.
   fetch_blob_verified "$REGISTRY_PUSHED_DIGEST" "$E2E_TMP/manifest-body" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$E2E_TEST_REPO/manifests/$REGISTRY_PUSHED_DIGEST" \
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$E2E_TEST_REPO/manifests/$REGISTRY_PUSHED_DIGEST" \
     -H "Accept: $REGISTRY_MANIFEST_ACCEPT" \
     -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
     || fail "manifest body bytes do not match the pushed digest $REGISTRY_PUSHED_DIGEST"
@@ -343,7 +379,7 @@ scenario_redirect() {
   [ "$status" = "200" ] \
     || fail "reverted blob GET: expected HTTP 200, got ${status:-none}"
   fetch_blob_verified "$config" "$E2E_TMP/blob-reverted-config" \
-    "http://127.0.0.1:$REGISTRY_LOCAL_PORT/v2/$E2E_TEST_REPO/blobs/$config" \
+    "https://drycc-registry:$REGISTRY_LOCAL_PORT/v2/$E2E_TEST_REPO/blobs/$config" \
     -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" \
     || fail "reverted inline blob bytes do not match the config digest $config"
   pull_test_image

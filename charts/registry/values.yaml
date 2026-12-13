@@ -36,6 +36,8 @@ podAntiAffinityPreset:
 
 # registry replicas
 replicas: 1
+# The registry always serves HTTPS on port 5000. The generated CA and serving
+# certificate are valid for 3650 days and persist in drycc-registry-tls.
 # registry storage redirect
 redirect: "false"
 

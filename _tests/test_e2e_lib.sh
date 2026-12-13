@@ -45,25 +45,29 @@
 #     fails loudly when VERSION is unset.
 #   - wait_registry_ready bounds the Deployment rollout wait;
 #     registry_pod_exec execs into deploy/drycc-registry in the fixed
-#     namespace; registry_unauthenticated_401 accepts only a 401 with the
-#     Basic realm="basic-realm" challenge (case-insensitive header match).
+#     namespace; registry_unauthenticated_401 accepts only a CA- and
+#     hostname-verified host-side 401 with the Basic realm="basic-realm"
+#     challenge (case-insensitive header match), never an in-pod --insecure one.
 #   - registry_credentials reads username/password from registry-secret
 #     (base64-decoded), never prints them, and fails loudly when empty or
-#     unreadable; port_forward_registry forwards 15000:5000 in the
-#     background, waits for /v2/, records the PID; restart_port_forward
-#     kills and re-runs it; cleanup stops the recorded forward;
-#     assert_v2_status captures headers with `curl -sS -D - -o /dev/null`,
-#     accepts only the expected status, and reports code/headers on failure
-#     without leaking the -u credential.
+#     unreadable; registry_tls_ca/registry_tls_snapshot handle only disposable
+#     TLS material without printing it; e2e_curl verifies the CA and service
+#     DNS SAN; port_forward_registry forwards 15000:5000 in the background,
+#     waits for HTTPS /v2/, records the PID; restart_port_forward kills and
+#     re-runs it; cleanup stops the recorded forward; assert_v2_status captures
+#     headers with `e2e_curl -sS -D - -o /dev/null`, accepts only the expected
+#     status, and reports code/headers on failure without leaking the -u credential.
 #   - registry-e2e.sh --list matches the scenario registry for both
 #     PROFILE=core and PROFILE=extended, and unknown scenarios fail.
 #   - push_test_image pulls the pinned echo image (exists-or-pull,
-#     E2E_TEST_IMAGE overridable), retags to 127.0.0.1:15000/e2e:v1, pushes
-#     with --creds (redacted in logs) and --tls-verify=false, records the
-#     pushed manifest digest from --digestfile (never a stale file), and
-#     fails loudly on pull/push error, a missing digest file, or a bad
-#     digest; pull_test_image pulls back with redacted creds and fails on a
-#     digest mismatch, a missing pushed digest, or a pull error.
+#     E2E_TEST_IMAGE overridable), retags to 127.0.0.1:15000/e2e:v1,
+#     pushes and pulls with --creds (redacted in logs), the disposable
+#     --cert-dir and --tls-verify=true using the serving certificate's loopback
+#     IP SAN, without any HOSTALIASES/cgo mapping or /etc/hosts dependency.
+#     records the pushed manifest digest from
+#     --digestfile (never a stale file), and fails loudly on pull/push error,
+#     a missing digest file, a bad digest, a digest mismatch, a missing pushed
+#     digest, or a pull error. No E2E image client may disable TLS verification.
 #   - registry_catalog_has/registry_tag_has match exact JSON membership
 #     (never substrings), reject null tags, curl errors, and invalid JSON,
 #     and never log the -u credential; registry_path_exists requires a
@@ -678,7 +682,7 @@ make_install_sandbox() {
   local dir=$1
   mkdir -p "$dir"
   local tool
-  for tool in awk bash cat date env git grep head mkdir rm sleep tail tr; do
+  for tool in awk bash cat chmod cp date env git grep head mkdir mv rm sleep tail tr; do
     ln -sf "$(command -v "$tool")" "$dir/$tool"
   done
   cat > "$dir/helm" << EOF
@@ -989,20 +993,23 @@ install_scenario_uses_absolute_rclone_path() {
 
 registry_unauthenticated_401_accepts_the_basic_realm_challenge() {
   local dir="$TEST_TMP/auth-401-ok"
-  make_install_sandbox "$dir"
+  make_auth_sandbox "$dir"
+  : > "$dir/kubectl.log"
   (
     export PATH="$dir"
     # Go canonicalizes the header to Www-Authenticate; curl -D emits CRLF.
-    export FAKE_EXEC_OUTPUT
-    FAKE_EXEC_OUTPUT=$(printf 'HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Basic realm="basic-realm"\r\nContent-Type: application/json\r\n\r\n')
+    export FAKE_CURL_HEADERS
+    FAKE_CURL_HEADERS=$(printf 'HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Basic realm="basic-realm"\r\nContent-Type: application/json\r\n\r\n')
     registry_unauthenticated_401
   ) > /dev/null 2>&1 || return 1
-  grep -q '^kubectl -n drycc-registry exec deploy/drycc-registry -- curl -sS -o /dev/null -D - http://127.0.0.1:5000/v2/$' "$dir/kubectl.log"
+  grep -q "^curl --cacert $E2E_TMP/registry-ca.crt --resolve drycc-registry:15000:127.0.0.1 -sS -o /dev/null -D - --max-time 10 https://drycc-registry:15000/v2/$" "$dir/curl.log" || return 1
+  ! grep -q -- '--insecure' "$dir/kubectl.log" "$dir/curl.log" || return 1
+  ! grep -q 'exec deploy/drycc-registry -- curl' "$dir/kubectl.log"
 }
 
 registry_unauthenticated_401_rejects_other_responses() {
   local dir="$TEST_TMP/auth-401-bad"
-  make_install_sandbox "$dir"
+  make_auth_sandbox "$dir"
   local response
   for response in \
     'HTTP/1.1 200 OK' \
@@ -1011,15 +1018,15 @@ registry_unauthenticated_401_rejects_other_responses() {
   do
     (
       export PATH="$dir"
-      export FAKE_EXEC_OUTPUT
-      FAKE_EXEC_OUTPUT=$(printf '%b\r\n\r\n' "$response")
+      export FAKE_CURL_HEADERS
+      FAKE_CURL_HEADERS=$(printf '%b\r\n\r\n' "$response")
       registry_unauthenticated_401
     ) > /dev/null 2>&1 && return 1
   done
-  # A failing curl (pod unreachable) must also be rejected.
+  # A failing verified host curl (forward unreachable) must also be rejected.
   (
     export PATH="$dir"
-    export FAKE_EXEC_STATUS=1
+    export FAKE_CURL_STATUS=1
     registry_unauthenticated_401
   ) > /dev/null 2>&1 && return 1
   return 0
@@ -1049,10 +1056,6 @@ check "registry_pod_exec execs into deploy/drycc-registry in drycc-registry" \
   registry_pod_exec_targets_the_deployment_in_the_fixed_namespace
 check "install scenario asserts the bucket via rclone's absolute path" \
   install_scenario_uses_absolute_rclone_path
-check "registry_unauthenticated_401 accepts 401 with Basic realm=basic-realm" \
-  registry_unauthenticated_401_accepts_the_basic_realm_challenge
-check "registry_unauthenticated_401 rejects 200, missing/wrong realm, curl failure" \
-  registry_unauthenticated_401_rejects_other_responses
 
 # ------------------------------------------------------------- auth helpers
 
@@ -1072,10 +1075,23 @@ make_auth_sandbox() {
   local dir=$1
   make_install_sandbox "$dir"
   ln -sf "$(command -v base64)" "$dir/base64"
+  ln -sf "$(command -v python3)" "$dir/python3"
   cat > "$dir/kubectl" << EOF
 #!/usr/bin/env bash
 printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
 if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "secret" ]; then
+  if [ "\${5:-}" = "drycc-registry-tls" ]; then
+    case "\$*" in
+      *' -o json')
+        if [ -n "\${FAKE_TLS_SECRET_JSON:-}" ]; then
+          printf '%s' "\$FAKE_TLS_SECRET_JSON"
+        else
+          printf '%s' '{"data":{"ca.key":"Y2Eta2V5","ca.crt":"Y2EtY3J0","tls.key":"dGxzLWtleQ==","tls.crt":"dGxzLWNydA=="}}'
+        fi ;;
+      *'{.data.ca\.crt}'*) printf '%s' "\${FAKE_REGISTRY_CA_CRT:-ZGlzcG9zYWJsZS1jYQ==}" ;;
+    esac
+    exit "\${FAKE_SECRET_GET_STATUS:-0}"
+  fi
   case "\$*" in
     *'{.data.username}'*) printf '%s' "\${FAKE_REGISTRY_USERNAME-test-user}" | base64 | tr -d '\n' ;;
     *'{.data.password}'*) printf '%s' "\${FAKE_REGISTRY_PASSWORD-test-password}" | base64 | tr -d '\n' ;;
@@ -1114,6 +1130,11 @@ esac
 EOF
   chmod +x "$dir/kubectl" "$dir/curl"
 }
+
+check "registry_unauthenticated_401 verifies CA and hostname for the Basic challenge" \
+  registry_unauthenticated_401_accepts_the_basic_realm_challenge
+check "registry_unauthenticated_401 rejects 200, missing/wrong realm, curl failure" \
+  registry_unauthenticated_401_rejects_other_responses
 
 registry_credentials_reads_secret_and_never_prints() {
   local dir="$TEST_TMP/creds-ok" out
@@ -1160,6 +1181,51 @@ registry_credentials_fails_on_empty_or_unreadable_secret() {
   status=$?
   [ "$status" -ne 0 ] || return 1
   printf '%s' "$out" | grep -qi 'registry-secret' || return 1
+  return 0
+}
+
+registry_tls_ca_writes_disposable_ca_without_printing() {
+  local dir="$TEST_TMP/tls-ca" out
+  make_auth_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    REGISTRY_CA_CERT="$dir/ca.crt"
+    registry_tls_ca
+  ) || return 1
+  [ -z "$out" ] || return 1
+  [ "$(cat "$dir/ca.crt")" = "disposable-ca" ] || return 1
+  grep -Fq 'kubectl -n drycc-registry get secret drycc-registry-tls -o jsonpath={.data.ca\.crt}' "$dir/kubectl.log"
+}
+
+registry_tls_snapshot_captures_all_fields_without_printing() {
+  local dir="$TEST_TMP/tls-snapshot" out
+  make_auth_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    registry_tls_snapshot "$dir/tls.before"
+  ) || return 1
+  [ -z "$out" ] || return 1
+  [ "$(cat "$dir/tls.before")" = 'ca.key=Y2Eta2V5
+ca.crt=Y2EtY3J0
+tls.key=dGxzLWtleQ==
+tls.crt=dGxzLWNydA==' ] || return 1
+  grep -q '^kubectl -n drycc-registry get secret drycc-registry-tls -o json$' "$dir/kubectl.log"
+}
+
+registry_tls_helpers_fail_on_unreadable_or_empty_material() {
+  local dir="$TEST_TMP/tls-bad"
+  make_auth_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_SECRET_GET_STATUS=1
+    REGISTRY_CA_CERT="$dir/ca.crt"
+    registry_tls_ca
+  ) > /dev/null 2>&1 && return 1
+  (
+    export PATH="$dir"
+    export FAKE_TLS_SECRET_JSON='{"data":{"ca.crt":"Y2EtY3J0"}}'
+    registry_tls_snapshot "$dir/tls.bad"
+  ) > /dev/null 2>&1 && return 1
   return 0
 }
 
@@ -1222,7 +1288,8 @@ assert_v2_status_accepts_matching_status() {
     assert_v2_status 401
   ) || return 1
   printf '%s' "$headers" | grep -q '401' || return 1
-  grep -q 'curl -sS -D - -o /dev/null' "$dir/curl.log"
+  grep -q "^curl --cacert $E2E_TMP/registry-ca.crt --resolve drycc-registry:15000:127.0.0.1 -sS -D - -o /dev/null" "$dir/curl.log" || return 1
+  grep -q 'https://drycc-registry:15000/v2/' "$dir/curl.log"
 }
 
 assert_v2_status_rejects_wrong_status_and_curl_failure() {
@@ -1256,6 +1323,12 @@ check "registry_credentials reads registry-secret and never prints credentials" 
   registry_credentials_reads_secret_and_never_prints
 check "registry_credentials fails loudly on an empty or unreadable secret" \
   registry_credentials_fails_on_empty_or_unreadable_secret
+check "registry_tls_ca writes the disposable CA without printing it" \
+  registry_tls_ca_writes_disposable_ca_without_printing
+check "registry_tls_snapshot captures all four fields without printing key material" \
+  registry_tls_snapshot_captures_all_fields_without_printing
+check "registry TLS helpers fail loudly on unreadable or incomplete material" \
+  registry_tls_helpers_fail_on_unreadable_or_empty_material
 check "port_forward_registry forwards 15000:5000, waits, records and stops the PID" \
   port_forward_registry_starts_waits_and_records_pid
 check "restart_port_forward kills the old forward and starts a new one" \
@@ -1293,6 +1366,10 @@ for a in "\$@"; do
   else logged+=("\$a"); fi
 done
 printf 'podman %s\n' "\${logged[*]}" >> "$dir/podman.log"
+if [ "\$1" = "push" ] || [ "\$1" = "pull" ]; then
+  printf 'podman-%s HOSTALIASES=%s GODEBUG=%s HTTPS_PROXY=%s HTTP_PROXY=%s\n' \
+    "\$1" "\${HOSTALIASES:-}" "\${GODEBUG:-}" "\${HTTPS_PROXY:-}" "\${HTTP_PROXY:-}" >> "$dir/podman-tls.log"
+fi
 if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
   [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
   exit 0
@@ -1321,6 +1398,18 @@ EOF
   chmod +x "$dir/podman"
 }
 
+# Assert the observable Podman invocation and disposable inputs, not just the
+# helper's exit status: verified clients connect to the loopback IP SAN directly
+# and never rely on a DNS alias or an untrusted certificate.
+assert_podman_registry_tls() {
+  local dir=$1 operation=$2
+  grep -q "^podman-$operation HOSTALIASES= GODEBUG= HTTPS_PROXY= HTTP_PROXY=$" "$dir/podman-tls.log" || return 1
+  [ "$(cat "$E2E_TMP/registry-image-client-certs/ca.crt" 2> /dev/null)" = "disposable-ca" ] || return 1
+  [ ! -e "$E2E_TMP/registry-image-client-hostaliases" ] || return 1
+  grep -q '127\.0\.0\.1:15000' "$dir/podman.log" || return 1
+  ! grep -Eq -- '--tls-verify=false|drycc-registry:15000/e2e:' "$dir/podman.log"
+}
+
 push_test_image_pulls_tags_pushes_and_records_digest() {
   local dir="$TEST_TMP/push-ok"
   make_push_sandbox "$dir"
@@ -1335,10 +1424,11 @@ push_test_image_pulls_tags_pushes_and_records_digest() {
   ) > /dev/null 2>&1 || return 1
   grep -q '^podman pull docker.io/hashicorp/http-echo:0.2.3$' "$dir/podman.log" || return 1
   grep -q '^podman tag docker.io/hashicorp/http-echo:0.2.3 127.0.0.1:15000/e2e:v1$' "$dir/podman.log" || return 1
-  grep -q "^podman push --creds REDACTED --tls-verify=false --digestfile $E2E_TMP/registry-pushed-digest 127.0.0.1:15000/e2e:v1$" "$dir/podman.log" || return 1
+  grep -q "^podman push --creds REDACTED --cert-dir $E2E_TMP/registry-image-client-certs --tls-verify=true --digestfile $E2E_TMP/registry-pushed-digest 127.0.0.1:15000/e2e:v1$" "$dir/podman.log" || return 1
   # The digest is read from the push --digestfile, not a local inspect:
   # podman can recompress blobs on push, changing the pushed manifest.
   ! grep -q '^podman inspect ' "$dir/podman.log" || return 1
+  assert_podman_registry_tls "$dir" push || return 1
   # The credential never lands in the invocation log.
   ! grep -q 'test-password' "$dir/podman.log" || return 1
 }
@@ -1429,7 +1519,8 @@ pull_test_image_pulls_and_compares_digest() {
     REGISTRY_PUSHED_DIGEST=sha256:pushed-digest-e2e
     pull_test_image
   ) > /dev/null 2>&1 || return 1
-  grep -q '^podman pull --creds REDACTED --tls-verify=false 127.0.0.1:15000/e2e:v1$' "$dir/podman.log" || return 1
+  grep -q "^podman pull --creds REDACTED --cert-dir $E2E_TMP/registry-image-client-certs --tls-verify=true 127.0.0.1:15000/e2e:v1$" "$dir/podman.log" || return 1
+  assert_podman_registry_tls "$dir" pull || return 1
   ! grep -q 'test-password' "$dir/podman.log" || return 1
 }
 
@@ -1488,7 +1579,7 @@ registry_catalog_has_matches_exact_membership() {
     registry_catalog_has missing && exit 1
     exit 0
   ) > /dev/null 2>&1 || return 1
-  grep -q 'http://127.0.0.1:15000/v2/_catalog' "$dir/curl.log" || return 1
+  grep -q 'https://drycc-registry:15000/v2/_catalog' "$dir/curl.log" || return 1
   grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
   ! grep -q 'test-password' "$dir/curl.log" || return 1
 }
@@ -1527,7 +1618,7 @@ registry_tag_has_matches_exact_membership() {
     registry_tag_has e2e missing && exit 1
     exit 0
   ) > /dev/null 2>&1 || return 1
-  grep -q 'http://127.0.0.1:15000/v2/e2e/tags/list' "$dir/curl.log" || return 1
+  grep -q 'https://drycc-registry:15000/v2/e2e/tags/list' "$dir/curl.log" || return 1
   grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
 }
 
@@ -1688,6 +1779,18 @@ EOF
 #!/usr/bin/env bash
 printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
 if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "secret" ]; then
+  if [ "\${5:-}" = "drycc-registry-tls" ]; then
+    case "\$*" in
+      *' -o json')
+        if [ -n "\${FAKE_TLS_SECRET_JSON:-}" ]; then
+          printf '%s' "\$FAKE_TLS_SECRET_JSON"
+        else
+          printf '%s' '{"data":{"ca.key":"Y2Eta2V5","ca.crt":"Y2EtY3J0","tls.key":"dGxzLWtleQ==","tls.crt":"dGxzLWNydA=="}}'
+        fi ;;
+      *'{.data.ca\.crt}'*) printf '%s' "\${FAKE_REGISTRY_CA_CRT:-ZGlzcG9zYWJsZS1jYQ==}" ;;
+    esac
+    exit "\${FAKE_SECRET_GET_STATUS:-0}"
+  fi
   case "\$*" in
     *'{.data.username}'*) printf '%s' "\${FAKE_REGISTRY_USERNAME-test-user}" | base64 | tr -d '\n' ;;
     *'{.data.password}'*) printf '%s' "\${FAKE_REGISTRY_PASSWORD-test-password}" | base64 | tr -d '\n' ;;
@@ -1746,7 +1849,8 @@ push_test_image_v2_pulls_tags_pushes_and_records_digest() {
   ) > /dev/null 2>&1 || return 1
   grep -q '^podman pull docker.io/library/alpine:3.20$' "$dir/podman.log" || return 1
   grep -q '^podman tag docker.io/library/alpine:3.20 127.0.0.1:15000/e2e:v2$' "$dir/podman.log" || return 1
-  grep -q "^podman push --creds REDACTED --tls-verify=false --digestfile $E2E_TMP/registry-pushed-digest-v2 127.0.0.1:15000/e2e:v2$" "$dir/podman.log" || return 1
+  grep -q "^podman push --creds REDACTED --cert-dir $E2E_TMP/registry-image-client-certs --tls-verify=true --digestfile $E2E_TMP/registry-pushed-digest-v2 127.0.0.1:15000/e2e:v2$" "$dir/podman.log" || return 1
+  assert_podman_registry_tls "$dir" push || return 1
   ! grep -q 'test-password' "$dir/podman.log" || return 1
 }
 
@@ -1761,7 +1865,8 @@ pull_test_image_v2_pulls_and_compares_digest() {
     REGISTRY_PUSHED_DIGEST_V2=sha256:pushed-digest-v2
     pull_test_image_v2
   ) > /dev/null 2>&1 || return 1
-  grep -q '^podman pull --creds REDACTED --tls-verify=false 127.0.0.1:15000/e2e:v2$' "$dir/podman.log" || return 1
+  grep -q "^podman pull --creds REDACTED --cert-dir $E2E_TMP/registry-image-client-certs --tls-verify=true 127.0.0.1:15000/e2e:v2$" "$dir/podman.log" || return 1
+  assert_podman_registry_tls "$dir" pull || return 1
   ! grep -q 'test-password' "$dir/podman.log" || return 1
 }
 
@@ -1804,7 +1909,7 @@ registry_manifest_config_digest_parses_config() {
     registry_manifest_config_digest e2e sha256:manifestdigest
   ) || return 1
   [ "$out" = "sha256:cfgdigest" ] || return 1
-  grep -q 'http://127.0.0.1:15000/v2/e2e/manifests/sha256:manifestdigest' "$dir/curl.log" || return 1
+  grep -q 'https://drycc-registry:15000/v2/e2e/manifests/sha256:manifestdigest' "$dir/curl.log" || return 1
   grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
   ! grep -q 'test-password' "$dir/curl.log" || return 1
 }
@@ -1843,7 +1948,7 @@ registry_manifest_status_prints_the_http_code() {
     registry_manifest_status e2e sha256:m
   ) || return 1
   [ "$out" = "404" ] || return 1
-  grep -q 'http://127.0.0.1:15000/v2/e2e/manifests/sha256:m' "$dir/curl.log" || return 1
+  grep -q 'https://drycc-registry:15000/v2/e2e/manifests/sha256:m' "$dir/curl.log" || return 1
   ! grep -q 'test-password' "$dir/curl.log" || return 1
 }
 
@@ -1857,7 +1962,7 @@ registry_delete_manifest_accepts_202_only() {
     registry_delete_manifest e2e sha256:m
   ) > /dev/null 2>&1 || return 1
   grep -q -- '-X DELETE' "$dir/curl.log" || return 1
-  grep -q 'http://127.0.0.1:15000/v2/e2e/manifests/sha256:m' "$dir/curl.log" || return 1
+  grep -q 'https://drycc-registry:15000/v2/e2e/manifests/sha256:m' "$dir/curl.log" || return 1
   grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
   ! grep -q 'test-password' "$dir/curl.log" || return 1
   # Any non-202 status or a curl error must fail.
@@ -2093,6 +2198,18 @@ EOF
 #!/usr/bin/env bash
 printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
 if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "secret" ]; then
+  if [ "\${5:-}" = "drycc-registry-tls" ]; then
+    case "\$*" in
+      *' -o json')
+        if [ -n "\${FAKE_TLS_SECRET_JSON:-}" ]; then
+          printf '%s' "\$FAKE_TLS_SECRET_JSON"
+        else
+          printf '%s' '{"data":{"ca.key":"Y2Eta2V5","ca.crt":"Y2EtY3J0","tls.key":"dGxzLWtleQ==","tls.crt":"dGxzLWNydA=="}}'
+        fi ;;
+      *'{.data.ca\.crt}'*) printf '%s' "\${FAKE_REGISTRY_CA_CRT:-ZGlzcG9zYWJsZS1jYQ==}" ;;
+    esac
+    exit "\${FAKE_SECRET_GET_STATUS:-0}"
+  fi
   case "\$*" in
     *'{.data.username}'*) printf '%s' "\${FAKE_REGISTRY_USERNAME-test-user}" | base64 | tr -d '\n' ;;
     *'{.data.password}'*) printf '%s' "\${FAKE_REGISTRY_PASSWORD-test-password}" | base64 | tr -d '\n' ;;
@@ -2145,6 +2262,10 @@ for a in "\$@"; do
   else logged+=("\$a"); fi
 done
 printf 'podman %s\n' "\${logged[*]}" >> "$dir/podman.log"
+if [ "\$1" = "push" ] || [ "\$1" = "pull" ]; then
+  printf 'podman-%s HOSTALIASES=%s GODEBUG=%s HTTPS_PROXY=%s HTTP_PROXY=%s\n' \
+    "\$1" "\${HOSTALIASES:-}" "\${GODEBUG:-}" "\${HTTPS_PROXY:-}" "\${HTTP_PROXY:-}" >> "$dir/podman-tls.log"
+fi
 if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
   [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
   exit 0
@@ -2301,7 +2422,7 @@ registry_blob_headers_gets_blob_with_redacted_creds() {
   ) || return 1
   printf '%s' "$headers" | grep -q '307' || return 1
   printf '%s' "$headers" | grep -q 'drycc-storage:9000' || return 1
-  grep -q 'http://127.0.0.1:15000/v2/e2e/blobs/sha256:abcdef' "$dir/curl.log" || return 1
+  grep -q 'https://drycc-registry:15000/v2/e2e/blobs/sha256:abcdef' "$dir/curl.log" || return 1
   grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
   ! grep -q 'test-password' "$dir/curl.log"
 }
@@ -2358,7 +2479,7 @@ manifest_blob_digests_parses_config_and_unique_layers() {
   [ "$out" = "sha256:cfg
 sha256:l1
 sha256:l2" ] || return 1
-  grep -q 'http://127.0.0.1:15000/v2/e2e/manifests/sha256:manifest' "$dir/curl.log" || return 1
+  grep -q 'https://drycc-registry:15000/v2/e2e/manifests/sha256:manifest' "$dir/curl.log" || return 1
   grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
   ! grep -q 'test-password' "$dir/curl.log"
 }
@@ -2407,7 +2528,7 @@ fetch_blob_verified_matches_body_sha256() {
     export FAKE_CURL_STATUS_CODE=200
     REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
     fetch_blob_verified "$digest" "$out" \
-      "http://127.0.0.1:15000/v2/e2e/blobs/$digest" \
+      "https://drycc-registry:15000/v2/e2e/blobs/$digest" \
       -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD"
   ) > /dev/null 2>&1 || return 1
   [ "$(cat "$out")" = "$body" ] || return 1
@@ -2427,7 +2548,7 @@ fetch_blob_verified_fails_on_mismatch_status_or_curl_error() {
     export FAKE_CURL_STATUS_CODE=200
     REGISTRY_USERNAME=test-user; REGISTRY_PASSWORD=test-password
     fetch_blob_verified sha256:wrong "$dir/blob-out" \
-      "http://127.0.0.1:15000/v2/e2e/blobs/sha256:wrong" \
+      "https://drycc-registry:15000/v2/e2e/blobs/sha256:wrong" \
       -u "$REGISTRY_USERNAME:$REGISTRY_PASSWORD" 2>&1
   ) && return 1
   printf '%s' "$err" | grep -q "$digest" || return 1
@@ -2461,7 +2582,7 @@ redirect_location_accepts_307_with_rustfs_location() {
     registry_redirect_location e2e sha256:abcdef
   ) || return 1
   [ "$out" = "http://drycc-storage:9000/registry/docker/registry/v2/blobs/sha256/ab/abcdef/data?X-Amz-Signature=x" ] || return 1
-  grep -q 'http://127.0.0.1:15000/v2/e2e/blobs/sha256:abcdef' "$dir/curl.log" || return 1
+  grep -q 'https://drycc-registry:15000/v2/e2e/blobs/sha256:abcdef' "$dir/curl.log" || return 1
   grep -q -- '-u REDACTED' "$dir/curl.log" || return 1
   ! grep -q 'test-password' "$dir/curl.log"
 }
@@ -2514,7 +2635,7 @@ verify_redirected_blob_checks_chain_and_target_with_resolve() {
   ) > /dev/null 2>&1 || return 1
   # The chain fetch starts at the registry forward, follows the redirect with
   # --resolve, and carries the (redacted) credential.
-  grep -q -- "-L --resolve drycc-storage:9000:127.0.0.1 -u REDACTED http://127.0.0.1:15000/v2/e2e/blobs/$digest" "$dir/curl.log" || return 1
+  grep -q -- "-L --resolve drycc-storage:9000:127.0.0.1 -u REDACTED https://drycc-registry:15000/v2/e2e/blobs/$digest" "$dir/curl.log" || return 1
   # The manual target fetch re-fetches the Location with --resolve and never
   # sends the registry credential to the storage target.
   grep -q -- '--resolve drycc-storage:9000:127.0.0.1 http://drycc-storage:9000/registry' "$dir/curl.log" || return 1
@@ -2714,6 +2835,70 @@ check "redirect suite has no nested podman client, image, or hosts overlay" \
 check "proxy scenario wires the DaemonSet, forward, catalog, denied writes, and 401" \
   proxy_scenario_wires_daemonset_forward_catalog_and_denied_writes
 
+# ------------------------------------------------------- container smoke TLS
+
+container_smoke_uses_disposable_tls_material() {
+  local dir="$TEST_TMP/container-smoke-tls"
+  mkdir -p "$dir"
+  cat > "$dir/podman" << EOF
+#!/usr/bin/env bash
+printf 'podman %s\n' "\$*" >> "$dir/podman.log"
+if [ "\$1" = "run" ]; then
+  count=\$(cat "$dir/run-count" 2> /dev/null || printf '0')
+  count=\$((count + 1))
+  printf '%s\n' "\$count" > "$dir/run-count"
+  printf 'job%s\n' "\$count"
+  exit 0
+fi
+if [ "\$1" = "inspect" ]; then
+  case "\$*" in
+    *job1*) printf '172.18.0.2\n' ;;
+    *job2*) printf '172.18.0.3\n' ;;
+    *job3*) printf '172.18.0.4\n' ;;
+  esac
+fi
+exit 0
+EOF
+  cat > "$dir/wait-for-port" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  cat > "$dir/curl" << 'EOF'
+#!/usr/bin/env bash
+case " $* " in
+  *' -X POST '*) printf '403' ;;
+  *) printf '200' ;;
+esac
+EOF
+  chmod +x "$dir/podman" "$dir/wait-for-port" "$dir/curl"
+  PATH="$dir:$PATH" bash "$SCRIPT_DIR/../contrib/ci/test.sh" fake-registry-image \
+    > "$dir/run.log" 2>&1 || return 1
+  grep -q -- '-e REGISTRY_HTTP_TLS_CERTIFICATE=/opt/drycc/registry/tls/tls.crt' "$dir/podman.log" || return 1
+  grep -q -- '-e REGISTRY_HTTP_TLS_KEY=/opt/drycc/registry/tls/tls.key' "$dir/podman.log" || return 1
+  grep -q -- ':/opt/drycc/registry/tls:ro' "$dir/podman.log" || return 1
+  grep -q -- '--add-host drycc-registry:172.18.0.3' "$dir/podman.log" || return 1
+  grep -q -- '-e DRYCC_REGISTRY_HOST=drycc-registry:5000' "$dir/podman.log" || return 1
+  grep -q -- ':/opt/drycc/nginx/tls:ro' "$dir/podman.log" || return 1
+  ! grep -q -- 'ca.key:/opt' "$dir/podman.log" || return 1
+  grep -q 'chmod 0755' "$dir/run.log" || return 1
+  grep -q 'openssl req' "$dir/run.log" || return 1
+  grep -q 'openssl x509' "$dir/run.log" || return 1
+
+  # An early failure must still remove the whole disposable key directory.
+  cat > "$dir/wait-for-port" << 'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+  mkdir -p "$dir/early-tmp"
+  PATH="$dir:$PATH" TMPDIR="$dir/early-tmp" \
+    bash "$SCRIPT_DIR/../contrib/ci/test.sh" fake-registry-image \
+    > "$dir/early.log" 2>&1 && return 1
+  [ -z "$(ls -A "$dir/early-tmp")" ]
+}
+
+check "container smoke uses disposable TLS and verifies the named registry upstream" \
+  container_smoke_uses_disposable_tls_material
+
 # ------------------------------------------------------- fixture static checks
 
 # The fixture must wire exactly what the chart's on-cluster storage mode
@@ -2813,6 +2998,7 @@ orchestrator_list_ok() {
 auth
 push-pull
 persistence
+upgrade-idempotency
 delete-gc" ]
 }
 
@@ -2826,6 +3012,7 @@ orchestrator_extended_list_ok() {
 auth
 push-pull
 persistence
+upgrade-idempotency
 delete-gc
 redirect
 proxy" ]
