@@ -196,7 +196,7 @@ build_and_load() {
 install_chart() {
   local tag=${VERSION:?VERSION is not set; build_and_load must run first}
   require_dev_registry
-  log "helm dependency build charts/registry (common from oci://registry.drycc.cc)"
+  log "helm dependency build charts/registry (common from oci://registry.drycc.dev)"
   helm dependency build "$REPO_ROOT/charts/registry"
   log "install registry chart into $REGISTRY_NAMESPACE with imageTag=$tag"
   helm upgrade --install registry "$REPO_ROOT/charts/registry" \
@@ -244,7 +244,7 @@ upgrade_chart() {
   fi
   [ -n "$tag" ] || fail "could not determine an imageTag for the chart upgrade"
   require_dev_registry
-  log "helm dependency build charts/registry (common from oci://registry.drycc.cc)"
+  log "helm dependency build charts/registry (common from oci://registry.drycc.dev)"
   helm dependency build "$REPO_ROOT/charts/registry"
   log "helm upgrade registry with $(basename "$values") (imageTag=$tag)"
   helm upgrade registry "$REPO_ROOT/charts/registry" \

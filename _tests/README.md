@@ -307,7 +307,7 @@ with `crictl images` inside the run's own control-plane container
 on in-cluster registry egress.
 
 `install_chart` runs `helm dependency build charts/registry` first (the
-chart depends on `common ~1.1.6` from `oci://registry.drycc.cc/drycc/charts`;
+chart depends on `common ~1.1.6` from `oci://registry.drycc.dev/drycc/charts`;
 the generated `Chart.lock` and `charts/*/charts/` are gitignored, matching
 the Controller/Passport convention), then:
 
@@ -557,7 +557,7 @@ a fresh disposable cluster:
 - **RustFS fixture:**
   `docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`
 - **Chart dependency:** `common` 1.1.6 from
-  `oci://registry.drycc.cc/drycc/charts`
+  `oci://registry.drycc.dev/drycc/charts`
 - **Test images:** `docker.io/hashicorp/http-echo:0.2.3` (pushed as `e2e:v1`),
   `docker.io/library/alpine:3.20` (pushed as `e2e:v2`). The redirect scenario
   needs **no client image**: the byte verification runs on host curl.

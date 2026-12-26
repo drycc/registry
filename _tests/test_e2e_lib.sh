@@ -170,7 +170,7 @@ source "$LIB"
 
 # Test fixtures only: the harness itself requires Woodpecker to inject
 # DEV_REGISTRY and CODENAME and has no defaults for either.
-export DEV_REGISTRY=registry.drycc.cc
+export DEV_REGISTRY=registry.drycc.dev
 export CODENAME=trixie
 
 # ---------------------------------------------------------------- require_cmd
@@ -716,7 +716,7 @@ if [ "\$1" = "exec" ] && [ "\$3" = "crictl" ]; then
   printf 'IMAGE TAG IMAGE ID SIZE\n'
   [ -n "\${FAKE_CRICTL_IMAGES:-}" ] && printf '%s\n' "\$FAKE_CRICTL_IMAGES"
   if [ "\${FAKE_CRICTL_REGISTRY_VERSION:-0}" = "1" ]; then
-    printf 'registry.drycc.cc/drycc/registry %s fakeid 100MB\n' "\${VERSION:-missing}"
+    printf 'registry.drycc.dev/drycc/registry %s fakeid 100MB\n' "\${VERSION:-missing}"
   fi
   exit 0
 fi
@@ -790,8 +790,8 @@ check "install_storage_fixture honors a tag-only RUSTFS_IMAGE override" \
 
 # The crictl listing every image preloaded: the built registry image, the
 # python-dev init image, and the tag form of the digest-pinned RustFS image.
-FAKE_CRICTL_ALL='registry.drycc.cc/drycc/registry e2e-unit-tag fakeid1 100MB
-registry.drycc.cc/drycc/python-dev latest fakeid2 200MB
+FAKE_CRICTL_ALL='registry.drycc.dev/drycc/registry e2e-unit-tag fakeid1 100MB
+registry.drycc.dev/drycc/python-dev latest fakeid2 200MB
 docker.io/rustfs/rustfs 1.0.7 fakeid3 300MB'
 
 build_and_load_builds_preloads_and_asserts_all_images() {
@@ -806,13 +806,13 @@ build_and_load_builds_preloads_and_asserts_all_images() {
     build_and_load
   ) > /dev/null 2>&1 || return 1
   # make podman-build with the chart's image repository and the run's tag.
-  grep -q "^make -C $TEST_TMP/fake-repo podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=e2e-unit-tag CODENAME=trixie$" "$dir/make.log" || return 1
+  grep -q "^make -C $TEST_TMP/fake-repo podman-build DRYCC_REGISTRY=registry.drycc.dev VERSION=e2e-unit-tag CODENAME=trixie$" "$dir/make.log" || return 1
   # The built registry image is saved by tag and loaded with retries helper.
-  grep -q "^podman save --format docker-archive -o $E2E_TMP/registry.drycc.cc_drycc_registry_e2e-unit-tag.tar registry.drycc.cc/drycc/registry:e2e-unit-tag$" "$dir/podman.log" || return 1
-  grep -q "^kind load image-archive $E2E_TMP/registry.drycc.cc_drycc_registry_e2e-unit-tag.tar --name drycc-registry-e2e-test$" "$dir/kind.log" || return 1
+  grep -q "^podman save --format docker-archive -o $E2E_TMP/registry.drycc.dev_drycc_registry_e2e-unit-tag.tar registry.drycc.dev/drycc/registry:e2e-unit-tag$" "$dir/podman.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/registry.drycc.dev_drycc_registry_e2e-unit-tag.tar --name drycc-registry-e2e-test$" "$dir/kind.log" || return 1
   # The init-container image is preloaded via the exists-or-pull path.
-  grep -q "^podman image exists registry.drycc.cc/drycc/python-dev:latest$" "$dir/podman.log" || return 1
-  grep -q "^kind load image-archive $E2E_TMP/registry.drycc.cc_drycc_python-dev_latest.tar --name drycc-registry-e2e-test$" "$dir/kind.log" || return 1
+  grep -q "^podman image exists registry.drycc.dev/drycc/python-dev:latest$" "$dir/podman.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/registry.drycc.dev_drycc_python-dev_latest.tar --name drycc-registry-e2e-test$" "$dir/kind.log" || return 1
   # The RustFS fixture image keeps the digest pull + re-tag preload path.
   local pinned='docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'
   grep -q "^podman pull $pinned$" "$dir/podman.log" || return 1
@@ -835,13 +835,13 @@ EOF
     export PATH="$dir"
     unset VERSION
     export FAKE_CRICTL_REGISTRY_VERSION=1
-    export FAKE_CRICTL_IMAGES='registry.drycc.cc/drycc/python-dev latest fakeid2 200MB
+    export FAKE_CRICTL_IMAGES='registry.drycc.dev/drycc/python-dev latest fakeid2 200MB
 docker.io/rustfs/rustfs 1.0.7 fakeid3 300MB'
     CLUSTER=drycc-registry-e2e-test
     REPO_ROOT="$TEST_TMP/fake-repo"
     build_and_load
   ) > /dev/null 2>&1 || return 1
-  grep -Eq "^make -C $TEST_TMP/fake-repo podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=e2e-abc1234-[0-9]+ CODENAME=trixie$" "$dir/make.log"
+  grep -Eq "^make -C $TEST_TMP/fake-repo podman-build DRYCC_REGISTRY=registry.drycc.dev VERSION=e2e-abc1234-[0-9]+ CODENAME=trixie$" "$dir/make.log"
 }
 
 build_and_load_honors_codename_override() {
@@ -920,7 +920,7 @@ build_and_load_fails_when_an_image_is_missing_from_crictl() {
     export PATH="$dir"
     export VERSION=e2e-unit-tag
     # The built registry image never made it into the node's image store.
-    export FAKE_CRICTL_IMAGES='registry.drycc.cc/drycc/python-dev latest fakeid2 200MB
+    export FAKE_CRICTL_IMAGES='registry.drycc.dev/drycc/python-dev latest fakeid2 200MB
 docker.io/rustfs/rustfs 1.0.7 fakeid3 300MB'
     CLUSTER=drycc-registry-e2e-test
     REPO_ROOT="$TEST_TMP/fake-repo"
@@ -928,7 +928,7 @@ docker.io/rustfs/rustfs 1.0.7 fakeid3 300MB'
   )
   status=$?
   [ "$status" -ne 0 ] || return 1
-  printf '%s' "$out" | grep -q 'registry.drycc.cc/drycc/registry:e2e-unit-tag'
+  printf '%s' "$out" | grep -q 'registry.drycc.dev/drycc/registry:e2e-unit-tag'
 }
 
 install_chart_builds_dependency_then_installs_with_preloaded_policy() {
@@ -942,7 +942,7 @@ install_chart_builds_dependency_then_installs_with_preloaded_policy() {
   ) > /dev/null 2>&1 || return 1
   # The OCI common dependency is built before the install.
   [ "$(head -n 1 "$dir/helm.log")" = "helm dependency build $TEST_TMP/fake-repo/charts/registry" ] || return 1
-  grep -q "^helm upgrade --install registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry --create-namespace -f $TEST_TMP/fake-repo/_tests/values.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
+  grep -q "^helm upgrade --install registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry --create-namespace -f $TEST_TMP/fake-repo/_tests/values.yaml --set imageRegistry=registry.drycc.dev --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
   # Images are preloaded: never Always; the chart default storage mode
   # stays untouched (no storage overrides on the command line).
   ! grep -q 'imagePullPolicy=Always' "$dir/helm.log" || return 1
@@ -2217,7 +2217,7 @@ if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "secret" ]; then
   exit "\${FAKE_SECRET_GET_STATUS:-0}"
 fi
 if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "deployment" ]; then
-  printf '%s' "\${FAKE_DEPLOY_IMAGE:-registry.drycc.cc/drycc/registry:e2e-live-tag}"
+  printf '%s' "\${FAKE_DEPLOY_IMAGE:-registry.drycc.dev/drycc/registry:e2e-live-tag}"
   exit 0
 fi
 if [ "\$1" = "-n" ] && [ "\$3" = "port-forward" ]; then
@@ -2336,7 +2336,7 @@ upgrade_chart_upgrades_with_version_and_preloaded_policy() {
     upgrade_chart "$TEST_TMP/fake-repo/_tests/values-redirect.yaml"
   ) > /dev/null 2>&1 || return 1
   grep -q "^helm dependency build $TEST_TMP/fake-repo/charts/registry$" "$dir/helm.log" || return 1
-  grep -q "^helm upgrade registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry -f $TEST_TMP/fake-repo/_tests/values-redirect.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
+  grep -q "^helm upgrade registry $TEST_TMP/fake-repo/charts/registry -n drycc-registry -f $TEST_TMP/fake-repo/_tests/values-redirect.yaml --set imageRegistry=registry.drycc.dev --set imageTag=e2e-unit-tag --set imagePullPolicy=IfNotPresent$" "$dir/helm.log" || return 1
   # An upgrade of an existing release, never a fresh --install.
   ! grep -q 'upgrade --install' "$dir/helm.log"
 }
@@ -2347,7 +2347,7 @@ upgrade_chart_derives_tag_from_live_deployment_without_version() {
   (
     export PATH="$dir"
     unset VERSION
-    export FAKE_DEPLOY_IMAGE=registry.drycc.cc/drycc/registry:e2e-live-tag
+    export FAKE_DEPLOY_IMAGE=registry.drycc.dev/drycc/registry:e2e-live-tag
     REPO_ROOT="$TEST_TMP/fake-repo"
     upgrade_chart "$TEST_TMP/fake-repo/_tests/values.yaml"
   ) > /dev/null 2>&1 || return 1
